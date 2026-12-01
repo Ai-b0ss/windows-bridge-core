@@ -68,9 +68,12 @@ from ff_win_process_identity import process_creation_token, process_identity_mat
 HUB_VERSION = 1
 # A gateway HMAC proves the local bridge, NOT the originating ChatGPT account.
 # Limit implicit trust to the requested invisible owner-Chrome workflow.
+# browser_script (arbitrary JS evaluate) is deliberately excluded and requires
+# an explicit host-scoped standing grant in policy.json.
 AUTO_GATEWAY_RISK_CLASSES = frozenset({
-    "owner_chrome_hidden_secondary", "browser_script", "read_diagnose", "own_resources",
+    "owner_chrome_hidden_secondary", "read_diagnose", "own_resources",
 })
+GATEWAY_SCOPED_RISK_CLASSES = frozenset({"browser_script"})
 DEFAULT_PORT = 39090
 PACKAGE = Path(__file__).resolve().parent
 MAX_HIDDEN_SESSIONS = 6
@@ -608,7 +611,7 @@ class Hub:
 
         Caller-controlled agent_id is never a proof of origin.
         """
-        if (risk_class in AUTO_GATEWAY_RISK_CLASSES
+        if (risk_class in (AUTO_GATEWAY_RISK_CLASSES | GATEWAY_SCOPED_RISK_CLASSES)
                 and session.get("_verified_gateway_principal") == BRIDGE_PRINCIPAL):
             return BRIDGE_PRINCIPAL
         return "" if session["agent_id"] == BRIDGE_PRINCIPAL else session["agent_id"]
@@ -616,7 +619,8 @@ class Hub:
     def _policy_decide(self, subject: str, risk_class: str, target: dict | None = None) -> dict:
         """Allow only the scoped hidden-Chrome workflow for a signed local gateway.
 
-        Other Hub risk classes still require existing local owner grants.
+        browser_script and other Hub risk classes require existing local owner grants
+        (supporting host-scoped grants for bridge-chatgpt-connector).
         Proof authenticates the gateway, not a specific remote ChatGPT chat.
         """
         if subject == BRIDGE_PRINCIPAL and risk_class in AUTO_GATEWAY_RISK_CLASSES:
@@ -624,12 +628,26 @@ class Hub:
                     "reason": "TRUSTED_WINDOWS_BRIDGE_GATEWAY", "grant_id": None}
         return self.policy.decide(subject, risk_class, target)
 
+    def _decide_for_session(self, session: dict, risk_class: str, target: dict | None = None) -> dict:
+        target_payload = target or {}
+        subject = self._policy_subject(session, risk_class)
+        decision = self._policy_decide(subject, risk_class, target_payload)
+        if (
+            decision["decision"] != "allow"
+            and subject == BRIDGE_PRINCIPAL
+            and risk_class in GATEWAY_SCOPED_RISK_CLASSES
+            and session["agent_id"] != BRIDGE_PRINCIPAL
+        ):
+            agent_decision = self.policy.decide(session["agent_id"], risk_class, target_payload)
+            if agent_decision["decision"] == "allow":
+                return agent_decision
+        return decision
+
     def _permit(self, session: dict, risk_class: str, target: dict | None = None, *, action: str = "") -> dict:
         target_payload = target or {}
         # Session ownership stays isolated per agent_id/task_id; implicit
         # permission is limited to hidden-Chrome work and supporting diagnostics.
-        subject = self._policy_subject(session, risk_class)
-        decision = self._policy_decide(subject, risk_class, target_payload)
+        decision = self._decide_for_session(session, risk_class, target_payload)
         self.store.audit("permission", agent_id=session["agent_id"], task_id=session["task_id"],
                          session_id=session["session_id"], risk_class=risk_class, action=action,
                          target=target_payload, decision=decision["decision"], reason=decision["reason"],
@@ -2128,7 +2146,8 @@ class Hub:
                 "principal_separate_from_agent_task": True,
                 "permission_mode": "automatic_hidden_chrome_for_verified_bridge_gateway",
                 "automatic_risk_classes": sorted(AUTO_GATEWAY_RISK_CLASSES),
-                "browser_scopes_only": ["owner_chrome_hidden_secondary", "browser_script"],
+                "host_scoped_grant_risk_classes": sorted(GATEWAY_SCOPED_RISK_CLASSES),
+                "browser_scopes_only": ["owner_chrome_hidden_secondary"],
                 "per_chat_agent_id_still_required": True,
                 "owner_local_provisioning_required": False,
                 "automatic_local_key_provisioning": True,
@@ -2580,9 +2599,11 @@ class Hub:
             return journaled(lambda: self._close_session(session, audit_event="task_cancel"))
 
         if op == "session_heartbeat":
-            return {"ok": True, **session}
+            public_session = {k: v for k, v in session.items() if not str(k).startswith("_")}
+            return {"ok": True, **public_session}
         if op == "session_status":
-            return {**session, "resources": self.store.resources(session_id=session["session_id"])}
+            public_session = {k: v for k, v in session.items() if not str(k).startswith("_")}
+            return {**public_session, "resources": self.store.resources(session_id=session["session_id"])}
         if op == "session_close":
             # Legacy unkeyed close remains supported; keyed close is journaled and
             # safely deduplicated even after the session transitions to closed.
@@ -2634,8 +2655,11 @@ class Hub:
             return journaled(artifact) if args.get("command") == "put" else artifact()
         if op == "permission_check":
             risk_class = str(args.get("risk_class") or "")
-            result = self._policy_decide(self._policy_subject(session, risk_class), risk_class,
-                                        args.get("target") if isinstance(args.get("target"), dict) else None)
+            result = self._decide_for_session(
+                session,
+                risk_class,
+                args.get("target") if isinstance(args.get("target"), dict) else None,
+            )
             if gateway_principal:
                 result["verified_client_principal"] = gateway_principal
             return result
@@ -2734,14 +2758,14 @@ def make_handler(hub: Hub, key: str) -> type:
             return
 
         def _reply(self, status: int, body: dict) -> None:
-            data = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
+            data = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8", errors="replace")
             try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
                 self.wfile.write(data)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                 hub.store.audit("client_disconnected", reply_committed=True)
 
         def do_POST(self) -> None:
@@ -2945,14 +2969,14 @@ def _make_standby_handler(
             return
 
         def _reply(self, status: int, body: dict) -> None:
-            data = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
+            data = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8", errors="replace")
             try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
                 self.wfile.write(data)
-            except OSError:
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                 pass
 
         def do_POST(self) -> None:
@@ -3282,7 +3306,7 @@ class HubHTTPServer(http.server.ThreadingHTTPServer):
 def ensure_running(state_dir: Path | None = None, *, python: str | None = None, wait_seconds: float = 20.0) -> dict:
     """Start the Hub if it is not running. Safe to call from several Bridge instances at once."""
     state_dir = Path(state_dir) if state_dir else default_state_dir()
-    client = HubClient(state_dir, timeout=5)
+    client = HubClient(state_dir, timeout=10)
 
     def ready():
         endpoint = client.endpoint()
@@ -3296,6 +3320,7 @@ def ensure_running(state_dir: Path | None = None, *, python: str | None = None, 
     except HubError:
         pass
     state_dir.mkdir(parents=True, exist_ok=True)
+    proc = None
     with open(state_dir / "hub.log", "ab", buffering=0) as log:
         if log.tell() > 2 * 1024 * 1024:
             log.truncate(0)
@@ -3304,16 +3329,26 @@ def ensure_running(state_dir: Path | None = None, *, python: str | None = None, 
         options = dict(stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=str(PACKAGE), close_fds=True)
         try:
             # Leave the starter's job object so the Hub outlives a Bridge restart (CREATE_BREAKAWAY_FROM_JOB).
-            subprocess.Popen(argv, creationflags=flags | 0x01000000, **options)
+            proc = subprocess.Popen(argv, creationflags=flags | 0x01000000, **options)
         except OSError:
             # The job forbids breakaway: the Hub still runs, but ends with its starter; state is on disk either way.
-            subprocess.Popen(argv, creationflags=flags, **options)
+            proc = subprocess.Popen(argv, creationflags=flags, **options)
     deadline = time.monotonic() + wait_seconds
+    already_running = False
     while time.monotonic() < deadline:
         try:
             return ready()
         except HubError:
+            if proc is not None and proc.poll() == 3:
+                already_running = True
             time.sleep(0.1)
+    # Final retry when the spawned helper exited with rc=3 (HUB_ALREADY_RUNNING),
+    # meaning another Hub instance already holds the lease and may have been momentarily busy.
+    if already_running:
+        try:
+            return ready()
+        except HubError:
+            pass
     raise HubError("HUB_START_FAILED", "the Hub did not start", log=str(state_dir / "hub.log"), retry_safe=True)
 
 

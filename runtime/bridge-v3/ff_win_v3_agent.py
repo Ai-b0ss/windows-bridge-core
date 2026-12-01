@@ -67,6 +67,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
 SENSITIVE_KEY_PARTS = (
     "token", "secret", "password", "passwd", "cookie", "authorization",
     "api_key", "apikey", "private_key", "credential", "listener_share",
+    "bearer", "hmac", "signature", "attestation", "x_ff3_key",
+    "x_ff_hub_key", "gateway_key", "signing_key", "session_seed",
 )
 
 
@@ -137,8 +139,14 @@ def save_config(cfg: dict[str, Any]) -> None:
     atomic_write_text(CONFIG_PATH, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
 
 
-_SENSITIVE_NAME_RE = r"(?:token|secret|password|passwd|cookie|authorization|api[_-]?key|apikey|private[_-]?key|credential)"
+_SENSITIVE_NAME_RE = r"(?:token|secret|password|passwd|cookie|authorization|api[_-]?key|apikey|private[_-]?key|credential|bearer|hmac|signing[_-]?key|gateway[_-]?key|x[_-]ff3[_-]key|x[_-]ff[_-]hub[_-]key)"
 _SENSITIVE_VALUE_RE = r'''(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&]+)'''
+_NON_SECRET_BOOL_LITERALS = frozenset({"true", "false", "null", "none"})
+_NON_SECRET_SUFFIXES = (
+    "_required", "_enabled", "_disabled", "_count", "_verified",
+    "_present", "_allowed", "_managed", "_exposed", "_supported",
+    "_policy", "_mode", "_status", "_hint", "_only",
+)
 _SENSITIVE_STRING_PATTERNS = (
     re.compile(rf"""(?i)(?P<prefix>\bBearer\s+)(?P<value>[A-Za-z0-9._~+/=-]{{8,}})"""),
     re.compile(rf"""(?i)(?P<prefix>--[A-Za-z0-9_.-]*{_SENSITIVE_NAME_RE}[A-Za-z0-9_.-]*(?:=|\s+))(?P<value>{_SENSITIVE_VALUE_RE})"""),
@@ -153,16 +161,35 @@ def _redacted_value(raw: str) -> str:
     return "<redacted>"
 
 
+def _scrub_live_secret(text: str) -> str:
+    state = globals().get("STATE")
+    secret = getattr(state, "secret", None)
+    if isinstance(secret, str) and len(secret) >= 8:
+        return text.replace(secret, "<redacted>")
+    return text
+
+
 def redact_string(value: str) -> str:
-    text = str(value)
+    text = _scrub_live_secret(str(value))
     # Audit strings are capped at 4000 characters anyway. Truncate before
     # running the secret-detection regexes so a very large command result
     # cannot monopolize the interpreter during audit redaction.
     truncated = len(text) > 4000
     if truncated:
         text = text[:4000]
-    for pattern in _SENSITIVE_STRING_PATTERNS:
-        text = pattern.sub(lambda match: match.group("prefix") + _redacted_value(match.group("value")), text)
+    for idx, pattern in enumerate(_SENSITIVE_STRING_PATTERNS):
+        if idx == 3:
+            def _sub_kv(match: re.Match[str]) -> str:
+                prefix = match.group("prefix")
+                raw_val = match.group("value")
+                key_clean = prefix.split(":")[0].split("=")[0].strip(" \"'").lower().replace("-", "_")
+                val_clean = raw_val.strip(" \"'}").lower()
+                if val_clean in _NON_SECRET_BOOL_LITERALS or any(key_clean.endswith(s) for s in _NON_SECRET_SUFFIXES):
+                    return match.group(0)
+                return prefix + _redacted_value(raw_val)
+            text = pattern.sub(_sub_kv, text)
+        else:
+            text = pattern.sub(lambda match: match.group("prefix") + _redacted_value(match.group("value")), text)
     if truncated:
         text += "...<truncated>"
     return text
@@ -246,7 +273,102 @@ def is_subpath(path: Path, root: Path) -> bool:
         return False
 
 
+def _canonical_path(path: Path) -> Path:
+    return Path(os.path.normcase(os.path.realpath(str(path))))
+
+
+def _protected_secret_roots() -> tuple[tuple[Path, ...], tuple[Path, ...], tuple[Path, ...]]:
+    """Canonical realpaths of internal Bridge/Hub secret files and directories.
+
+    Resolving through os.path.realpath ensures NTFS junctions (such as
+    %LOCALAPPDATA%\\FF-Windows-Bridge -> K:\\FF-Windows-Bridge) map to the
+    exact same physical paths and cannot bypass the denylist.
+    Also includes the parent root when running under prelogin-runtime (port 39076)
+    and the default user FF-Windows-Bridge root so fallback instances can never
+    read primary Bridge/Hub secrets.
+    """
+    candidates: list[Path] = [BRIDGE_ROOT, V3_ROOT.parent]
+    for base in (BRIDGE_ROOT, V3_ROOT.parent):
+        if base.name.lower() == "prelogin-runtime":
+            candidates.append(base.parent)
+    default_root = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "FF-Windows-Bridge"
+    candidates.append(default_root)
+    roots: list[Path] = []
+    for candidate in candidates:
+        try:
+            canon = _canonical_path(candidate)
+        except OSError:
+            continue
+        if canon not in roots:
+            roots.append(canon)
+    denied_files: list[Path] = []
+    denied_dirs: list[Path] = []
+    hub_dirs: list[Path] = []
+    try:
+        denied_files.append(_canonical_path(SECRET_PATH))
+    except OSError:
+        pass
+    explicit_hub_state = os.environ.get("FF_HUB_STATE")
+    if explicit_hub_state:
+        try:
+            env_hub_dir = _canonical_path(Path(explicit_hub_state))
+            hub_dirs.append(env_hub_dir)
+            denied_files.extend([
+                _canonical_path(env_hub_dir / "hub.key"),
+                _canonical_path(env_hub_dir / "bridge-client-principal.key"),
+            ])
+            denied_dirs.extend([
+                _canonical_path(env_hub_dir / "gateway-sessions"),
+                _canonical_path(env_hub_dir / "vault"),
+                _canonical_path(env_hub_dir / "clients"),
+                _canonical_path(env_hub_dir / "entry-authority"),
+            ])
+        except OSError:
+            pass
+    for root in roots:
+        denied_files.append(_canonical_path(root / "bridge-v3" / "secret"))
+        denied_files.append(_canonical_path(root / "prelogin-runtime" / "bridge-v3" / "secret"))
+        hub_dir = _canonical_path(root / "state" / "hub")
+        if hub_dir not in hub_dirs:
+            hub_dirs.append(hub_dir)
+        denied_files.append(_canonical_path(hub_dir / "hub.key"))
+        denied_files.append(_canonical_path(hub_dir / "bridge-client-principal.key"))
+        denied_dirs.extend([
+            _canonical_path(hub_dir / "gateway-sessions"),
+            _canonical_path(hub_dir / "vault"),
+            _canonical_path(hub_dir / "clients"),
+            _canonical_path(hub_dir / "entry-authority"),
+            _canonical_path(root / "state" / "cf-flight-controller"),
+            _canonical_path(root / "state" / "task-authority"),
+        ])
+    return tuple(denied_files), tuple(denied_dirs), tuple(hub_dirs)
+
+
+def is_protected_secret_path(path: Path) -> bool:
+    try:
+        target = _canonical_path(path)
+    except OSError:
+        return True
+    denied_files, denied_dirs, hub_dirs = _protected_secret_roots()
+    if target in denied_files:
+        return True
+    for protected_dir in denied_dirs:
+        if target == protected_dir or is_subpath(target, protected_dir):
+            return True
+    if target.suffix.lower() == ".key":
+        for hub_dir in hub_dirs:
+            if is_subpath(target, hub_dir):
+                return True
+    return False
+
+
 def enforce_allowed(path: Path) -> None:
+    if is_protected_secret_path(path):
+        raise RPCError(
+            "PATH_PROTECTED_SECRET_DENIED",
+            "access to internal Bridge/Hub secret and credential state paths is forbidden",
+            details={"execution_started": False},
+        )
     allowed = STATE.config.get("allowedDirectories", [])
     if not isinstance(allowed, list):
         raise RPCError("CONFIG_ALLOWED_DIRECTORIES_INVALID")
@@ -749,7 +871,7 @@ class Session:
 
     def append_event(self, stream: str, text: str) -> None:
         with self.lock:
-            safe_text = redact_string(text)
+            safe_text = redact_string(_scrub_live_secret(text))
             event = {"seq": self.next_seq, "stream": stream, "text": safe_text, "ts": now_ms()}
             self.next_seq += 1
             self.events.append(event)
@@ -1027,6 +1149,36 @@ def op_set_config_value(args: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "key": key, "value": redact(value)}
 
 
+_CHILD_ENV_DENY_EXACT = frozenset({
+    "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "ACTIONS_RUNTIME_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "RUNNER_TRACKING_ID",
+    "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY",
+    "HF_TOKEN", "NPM_TOKEN", "PYPI_API_TOKEN",
+    "FF_HUB_KEY", "FF_BROWSER_HUB_KEY", "FF_MANAGED_PW_KEY", "FF3_KEY",
+})
+_CHILD_ENV_DENY_PREFIXES = (
+    "GITHUB_", "ACTIONS_", "CLOUDFLARE_", "CF_API_", "AWS_SECRET_", "AWS_SESSION_",
+)
+_CHILD_ENV_DENY_SUFFIXES = (
+    "_API_KEY", "_SECRET", "_SECRET_KEY", "_ACCESS_TOKEN",
+    "_AUTH_TOKEN", "_PRIVATE_KEY", "_PASSWORD",
+)
+
+
+def _sanitized_child_env() -> dict[str, str]:
+    env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        upper = key.upper()
+        if (
+            upper in _CHILD_ENV_DENY_EXACT
+            or upper.startswith(_CHILD_ENV_DENY_PREFIXES)
+            or upper.endswith(_CHILD_ENV_DENY_SUFFIXES)
+        ):
+            continue
+        env[key] = value
+    return env
+
+
 def op_start_process(args: dict[str, Any]) -> dict[str, Any]:
     from cua_task_authority import identity, AuthorityError
     owner_scope = None
@@ -1045,11 +1197,7 @@ def op_start_process(args: dict[str, Any]) -> dict[str, Any]:
     if not cwd.is_dir():
         raise RPCError("CWD_NOT_FOUND", details={"cwd": str(cwd)})
     argv = shell_argv(command, args.get("shell"))
-    env = os.environ.copy()
-    for key in list(env):
-        upper = key.upper()
-        if upper.startswith("GITHUB_") or upper in {"GH_TOKEN", "GH_ENTERPRISE_TOKEN", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "RUNNER_TRACKING_ID"}:
-            env.pop(key, None)
+    env = _sanitized_child_env()
     detached = bool(args.get("detached", False))
     flags = 0
     session_id = uuid.uuid4().hex[:16]
@@ -1151,7 +1299,7 @@ def op_interact_with_process(args: dict[str, Any]) -> dict[str, Any]:
         session.process.stdin.write(data.encode("utf-8"))
         session.process.stdin.flush()
     except Exception as exc:
-        raise RPCError("PROCESS_INPUT_FAILED", str(exc)) from exc
+        raise RPCError("PROCESS_INPUT_FAILED", type(exc).__name__) from exc
     wait_ms = args.get("wait_ms", 250)
     if isinstance(wait_ms, int) and wait_ms > 0:
         time.sleep(min(wait_ms, 5000) / 1000.0)
@@ -1544,17 +1692,42 @@ def op_search_code(args: dict[str, Any]) -> dict[str, Any]:
     timeout_seconds = min(max(int(args.get("timeout_seconds", 30)), 1), 120)
     rg = _find_ripgrep()
     if rg:
-        argv = [rg, "--line-number", "--no-heading", "--color", "never", "--no-config", "--hidden", "--no-ignore", "--max-filesize", str(MAX_INLINE_BYTES)]
+        argv = [
+            rg, "--line-number", "--no-heading", "--color", "never", "--no-config",
+            "--hidden", "--no-ignore", "--max-filesize", str(MAX_INLINE_BYTES),
+            "--glob", "!**/bridge-v3/secret",
+            "--glob", "!**/state/hub/*.key",
+            "--glob", "!**/state/hub/gateway-sessions/**",
+            "--glob", "!**/state/hub/vault/**",
+            "--glob", "!**/state/hub/clients/**",
+            "--glob", "!**/state/hub/entry-authority/**",
+            "--glob", "!**/state/cf-flight-controller/**",
+            "--glob", "!**/state/task-authority/**",
+        ]
         if literal:
             argv.append("-F")
         if not case_sensitive:
             argv.append("-i")
         argv += [query, str(root)]
         lines, truncated, partial, error_count = _ripgrep_search(argv, max_results, timeout_seconds)
+        safe_lines: list[str] = []
+        for entry_line in lines:
+            if root.is_file():
+                candidate_path = root
+            else:
+                parts = entry_line.split(":", 2)
+                if len(parts) >= 3 and len(parts[0]) == 1 and parts[1].startswith(("\\", "/")):
+                    candidate_str = parts[0] + ":" + parts[1].split(":", 1)[0]
+                else:
+                    candidate_str = parts[0]
+                candidate_path = Path(candidate_str)
+            if is_protected_secret_path(candidate_path):
+                continue
+            safe_lines.append(entry_line)
         return {
             "engine": "ripgrep",
-            "results": lines,
-            "matches": lines,
+            "results": safe_lines,
+            "matches": safe_lines,
             "truncated": truncated,
             "partial": partial,
             "error_count": error_count,
@@ -1563,7 +1736,17 @@ def op_search_code(args: dict[str, Any]) -> dict[str, Any]:
     pattern = re.compile(re.escape(query) if literal else query, flags)
     results: list[dict[str, Any]] = []
     deadline = time.monotonic() + timeout_seconds
-    paths = [root] if root.is_file() else (Path(base) / name for base, _, files in os.walk(root) for name in files)
+    if root.is_file():
+        paths = [root]
+    else:
+        def _walk_safe():
+            for base, dirs, files in os.walk(root):
+                dirs[:] = [d for d in dirs if not is_protected_secret_path(Path(base) / d)]
+                for name in files:
+                    candidate = Path(base) / name
+                    if not is_protected_secret_path(candidate):
+                        yield candidate
+        paths = _walk_safe()
     for path in paths:
         if time.monotonic() >= deadline:
             raise RPCError("SEARCH_TIMEOUT", details={"engine": "python", "timeout_seconds": timeout_seconds})
@@ -1647,7 +1830,7 @@ def op_run_code(args: dict[str, Any]) -> dict[str, Any]:
     else:
         raise RPCError("LANGUAGE_UNSUPPORTED")
     cwd = normalize_path(str(args.get("cwd") or Path.home()))
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GITHUB_") and k.upper() not in {"GH_TOKEN", "GH_ENTERPRISE_TOKEN", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "RUNNER_TRACKING_ID"}}
+    env = _sanitized_child_env()
     process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                cwd=str(cwd), env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:
@@ -1658,10 +1841,19 @@ def op_run_code(args: dict[str, Any]) -> dict[str, Any]:
             terminate_pid(process.pid)
             process.wait(timeout=10)
         raise
+    raw_out = safe_decode(stdout)[-500_000:]
+    raw_err = safe_decode(stderr)[-500_000:]
+    try:
+        from ff_win_v3_security import scrub_text as _scrub_out
+        clean_out = _scrub_out(raw_out, STATE.secret)
+        clean_err = _scrub_out(raw_err, STATE.secret)
+    except Exception:
+        clean_out = _scrub_live_secret(raw_out)
+        clean_err = _scrub_live_secret(raw_err)
     return {
         "exit_code": process.returncode,
-        "stdout": safe_decode(stdout)[-500_000:],
-        "stderr": safe_decode(stderr)[-500_000:],
+        "stdout": clean_out,
+        "stderr": clean_err,
     }
 
 
@@ -1995,7 +2187,7 @@ def dispatch(request: dict[str, Any]) -> dict[str, Any]:
             **({"audit_error": audit_error} if audit_error else {}),
             "schema": "ff-win-v3-result-v1", "ok": False, "request_id": request_id,
             "device": platform.node(), "op": op, "duration_ms": duration,
-            "error_code": exc.code, "message": exc.message, "details": exc.details,
+            "error_code": exc.code, "message": redact_string(exc.message), "details": exc.details,
         }
     except subprocess.TimeoutExpired:
         duration = now_ms() - started
@@ -2012,7 +2204,7 @@ def dispatch(request: dict[str, Any]) -> dict[str, Any]:
             **({"audit_error": audit_error} if audit_error else {}),
             "schema": "ff-win-v3-result-v1", "ok": False, "request_id": request_id,
             "device": platform.node(), "op": op, "duration_ms": duration,
-            "error_code": "INTERNAL_ERROR", "message": f"{type(exc).__name__}: {exc}"[:2000],
+            "error_code": "INTERNAL_ERROR", "message": type(exc).__name__,
         }
 
 
@@ -2098,7 +2290,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             try:
                 self.send_json(200, dispatch(request))
             except RPCError as exc:
-                self.send_json(400, {"ok": False, "error_code": exc.code, "message": exc.message, "details": exc.details})
+                self.send_json(400, {"ok": False, "error_code": exc.code, "message": redact_string(exc.message), "details": exc.details})
             return
         if self.path == "/shutdown":
             close_runtime_resources()

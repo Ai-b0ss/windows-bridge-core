@@ -73,7 +73,7 @@ def main():
         def call(op,args=None,session=None,key=None,expect=None):
             request={"op":op,"args":args or {}}
             if session:
-                request.update(session_id=session["session_id"],session_secret=session["session_secret"])
+                request["session_id"]=session["session_id"]
             if key:request["request_key"]=key
             result=rpc(port,secret,"hub",request,"hub-real-chrome-rpc")
             if expect:

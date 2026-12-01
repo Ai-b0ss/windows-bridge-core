@@ -164,8 +164,25 @@ class RequestJournal:
         # The durable dispatching record is committed before calling the tool.
         # If dispatch or serialization crashes, leave it uncertain, never replay.
         response = dispatch()
+        is_retryable_error = (
+            isinstance(response, dict)
+            and response.get("ok") is False
+            and isinstance(response.get("details"), dict)
+            and response["details"].get("retry_safe") is True
+            and response["details"].get("attempted") is not True
+        )
         try:
             response = redact(response)
+            if is_retryable_error:
+                with closing(self._connect()) as connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    connection.execute(
+                        "DELETE FROM outcomes WHERE request_key=? AND fingerprint=? AND state='dispatching'",
+                        (key, fingerprint),
+                    )
+                    connection.execute("DELETE FROM outcome_timestamps WHERE request_key=?", (key,))
+                    connection.commit()
+                return {"request_key": key, "state": "failed", "cached": False, "response": response, "retry_safe": True}
             encoded = json.dumps(response, ensure_ascii=False, allow_nan=False)
             with closing(self._connect()) as connection:
                 connection.execute("BEGIN IMMEDIATE")

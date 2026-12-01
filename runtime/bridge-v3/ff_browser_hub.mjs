@@ -1171,11 +1171,16 @@ export class BrowserHub {
         const raw = await (await this._locate(tab, target)).evaluate(element => {
           const tag = String(element.tagName || '').toUpperCase();
           const type = String(element.type || '').toLowerCase();
+          const ac = String(element.getAttribute && element.getAttribute('autocomplete') || '').toLowerCase().trim();
+          const sensitive = type === 'password' || (!!ac && ac.split(/\s+/).some(
+            k => k === 'current-password' || k === 'new-password' || k === 'one-time-code' || k.startsWith('cc-')
+          ));
           if (tag === 'INPUT' || tag === 'TEXTAREA') {
             const isCheckable = tag === 'INPUT' && (type === 'checkbox' || type === 'radio');
+            const masked = sensitive ? '[REDACTED_PASSWORD]' : String(element.value ?? '');
             return {
-              text: isCheckable ? (element.checked ? 'checked' : 'unchecked') : String(element.value ?? ''),
-              value: String(element.value ?? ''),
+              text: isCheckable ? (element.checked ? 'checked' : 'unchecked') : masked,
+              value: masked,
               ...(isCheckable ? {checked: Boolean(element.checked)} : {}),
             };
           }

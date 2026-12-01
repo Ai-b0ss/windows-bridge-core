@@ -123,12 +123,14 @@ def _read_multiple_files_paged(core: Any, args: dict[str, Any]) -> dict[str, Any
             )
             record = {"ok": True, "index": index, "path": item, "result": result}
         except Exception as exc:
+            raw_msg = getattr(exc, "message", type(exc).__name__)
+            safe_msg = core.redact_string(str(raw_msg))[:1000] if hasattr(core, "redact_string") else str(raw_msg)[:1000]
             record = {
                 "ok": False,
                 "index": index,
                 "path": item,
                 "error": getattr(exc, "code", type(exc).__name__),
-                "message": getattr(exc, "message", str(exc))[:1000],
+                "message": safe_msg,
             }
         encoded_len = len(json.dumps(record, ensure_ascii=False, separators=(",", ":")))
         if results and total_chars + encoded_len > max_chars:

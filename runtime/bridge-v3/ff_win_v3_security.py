@@ -12,6 +12,13 @@ from typing import Any
 # Content-aware redaction complements key-name redaction in the core agent.
 # Keep patterns deliberately bounded to recognizable credential syntax so normal
 # command/history metadata remains useful.
+_NON_SECRET_KEY_SUFFIXES = (
+    "_required", "_enabled", "_disabled", "_count", "_verified",
+    "_present", "_allowed", "_managed", "_exposed", "_supported",
+    "_policy", "_mode", "_status", "_hint", "_only",
+)
+_NON_SECRET_LITERAL_VALUES = frozenset({"true", "false", "null", "none"})
+
 _CREDENTIAL_PATTERNS = [
     re.compile(r"(?im)\b(authorization\s*:\s*)[^\r\n]+"),
     re.compile(r"(?im)\b(proxy-authorization\s*:\s*)[^\r\n]+"),
@@ -19,10 +26,15 @@ _CREDENTIAL_PATTERNS = [
     re.compile(r"(?im)\b(set-cookie\s*:\s*)[^\r\n]+"),
     re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{6,}"),
     re.compile(
-        r"(?i)\b(api[_-]?key|apikey|token|password|passwd|secret|credential)"
-        r"(\s*[:=]\s*)([\"']?)([^\s&;,\"'}]{3,})([\"']?)"
+        r"(?i)(?:(?<=[^A-Za-z0-9_-])|^)([\"']?[A-Za-z0-9_-]*(?:api[_-]?key|apikey|token|password|passwd|secret|credential|bearer|hmac|signing[_-]?key|gateway[_-]?key|x[_-]ff3[_-]key|x[_-]ff[_-]hub[_-]key)[A-Za-z0-9_-]*[\"']?)"
+        r"(\s*[:=]\s*)([\"']?)([^\s&;,\"'}\]]{3,})([\"']?)"
     ),
 ]
+
+
+def _is_non_secret_metadata_key(key: str) -> bool:
+    cleaned = key.strip(" \"'").lower().replace("-", "_")
+    return any(cleaned.endswith(suffix) for suffix in _NON_SECRET_KEY_SUFFIXES)
 
 
 def scrub_text(text: str, bridge_secret: str | None = None) -> str:
@@ -35,7 +47,13 @@ def scrub_text(text: str, bridge_secret: str | None = None) -> str:
         elif index == 4:
             out = pattern.sub(lambda m: m.group(1) + "<redacted>", out)
         else:
-            out = pattern.sub(lambda m: m.group(1) + m.group(2) + "<redacted>", out)
+            def _replace_kv(match: re.Match[str]) -> str:
+                key_name = match.group(1)
+                val = match.group(4)
+                if val.lower() in _NON_SECRET_LITERAL_VALUES or _is_non_secret_metadata_key(key_name):
+                    return match.group(0)
+                return key_name + match.group(2) + match.group(3) + "<redacted>" + match.group(5)
+            out = pattern.sub(_replace_kv, out)
     return out
 
 
@@ -49,7 +67,9 @@ def make_redactor(core: Any):
             out: dict[str, Any] = {}
             for key, child in value.items():
                 normalized = str(key).lower().replace("-", "_")
-                if any(part in normalized for part in sensitive_parts):
+                if any(part in normalized for part in sensitive_parts) and not (
+                    isinstance(child, (bool, int, float)) and _is_non_secret_metadata_key(normalized)
+                ):
                     out[str(key)] = "<redacted>"
                 else:
                     out[str(key)] = redact(child, depth + 1)

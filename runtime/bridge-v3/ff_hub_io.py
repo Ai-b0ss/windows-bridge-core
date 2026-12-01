@@ -25,6 +25,27 @@ from ff_hub_store import HubError
 MAX_FILE_BYTES = 1024 * 1024
 MAX_OUTPUT_BYTES = 1024 * 1024
 
+_WORKER_ENV_DENY_EXACT = frozenset({
+    "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "ACTIONS_RUNTIME_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "RUNNER_TRACKING_ID",
+    "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY",
+    "HF_TOKEN", "NPM_TOKEN", "PYPI_API_TOKEN",
+    "FF_HUB_KEY", "FF_BROWSER_HUB_KEY", "FF_MANAGED_PW_KEY", "FF3_KEY",
+})
+_WORKER_ENV_DENY_PREFIXES = ("GITHUB_", "ACTIONS_", "CLOUDFLARE_", "CF_API_", "AWS_SECRET_", "AWS_SESSION_")
+_WORKER_ENV_DENY_SUFFIXES = ("_API_KEY", "_SECRET", "_SECRET_KEY", "_ACCESS_TOKEN", "_AUTH_TOKEN", "_PRIVATE_KEY", "_PASSWORD")
+
+
+def _sanitized_worker_env() -> dict[str, str]:
+    return {
+        k: v for k, v in os.environ.items()
+        if not (
+            k.upper() in _WORKER_ENV_DENY_EXACT
+            or k.upper().startswith(_WORKER_ENV_DENY_PREFIXES)
+            or k.upper().endswith(_WORKER_ENV_DENY_SUFFIXES)
+        )
+    }
+
 
 def atomic_json(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -242,7 +263,13 @@ class HubIO:
         if log.exists():
             with log.open("rb") as stream:
                 stream.seek(max(0, log.stat().st_size - 65536))
-                result["output"] = stream.read(65536).decode("utf-8", errors="replace")
+                raw_tail = stream.read(65536).decode("utf-8", errors="replace")
+            try:
+                from ff_win_v3_security import scrub_text as _scrub_tail
+                raw_tail = _scrub_tail(raw_tail)
+            except Exception:
+                pass
+            result["output"] = raw_tail
             result["output_tail_only"] = log.stat().st_size > 65536
         return result
 
@@ -300,13 +327,14 @@ def run_worker(directory: Path) -> int:
     result["supervisor_create_time"] = process_creation_token(os.getpid())
     process = None
     try:
+        worker_env = _sanitized_worker_env()
         if os.name == "nt":
             from ff_win_detached_job import DetachedJobProcess
-            process = DetachedJobProcess(spec["argv"], cwd=spec["cwd"], env=dict(os.environ),
+            process = DetachedJobProcess(spec["argv"], cwd=spec["cwd"], env=worker_env,
                                          session_id=spec["job_token"], log_file=log)
         else:
             with log.open("ab", buffering=0) as stream:
-                process = subprocess.Popen(spec["argv"], cwd=spec["cwd"], stdin=subprocess.DEVNULL,
+                process = subprocess.Popen(spec["argv"], cwd=spec["cwd"], env=worker_env, stdin=subprocess.DEVNULL,
                                            stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
         result["pid"] = process.pid
         result["create_time"] = process_creation_token(process.pid)

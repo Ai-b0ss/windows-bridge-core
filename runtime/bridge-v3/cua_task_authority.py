@@ -259,6 +259,15 @@ def guard_effect(core, store, op, original, *, chat_permission=None):
             hint = core.command_blocked(args.get("command", args.get("input", "")))
         elif op == "run_code":
             hint = core.code_blocked(str(args.get("language", "python")).lower(), args.get("code", ""))
+        elif op == "set_config_value":
+            if args.get("key") in {"blockedCommands", "auditEnabled", "allowedDirectories", "allowedShells", "urlReadEnabled"}:
+                hint = f"config:{args.get('key')}"
+        elif op == "set_config_values":
+            vals = args.get("values")
+            if isinstance(vals, dict):
+                protected_keys = sorted(set(vals) & {"blockedCommands", "auditEnabled", "allowedDirectories", "allowedShells", "urlReadEnabled"})
+                if protected_keys:
+                    hint = "config:" + ",".join(protected_keys)
         if dangerous or hint or op in {"delete_path", "kill_process"}:
             if not consequence or not consequence.get("purpose") or not consequence.get("targets") or not consequence.get("risk"):
                 raise core.RPCError("EFFECT_SCOPE_REQUIRED", details={"execution_started": False})
