@@ -49,6 +49,10 @@ PROFILE_DIR_RE = re.compile(r"^(?:Default|Profile [0-9]+)$")
 CHROME_VERSION_RE = re.compile(r"^(Chrome|Chromium)/(\d+)\.(\d+)\.(\d+)\.(\d+)$")
 MAX_TARGETS_PER_OWNER = 8
 MAX_TARGETS_TOTAL = 24
+MAX_FRAMES_PER_TARGET = 24
+MAX_CONTROLS_MAIN = 128
+MAX_CONTROLS_PER_CHILD_FRAME = 64
+MAX_CONTROLS_TOTAL = 256
 DEFAULT_VIEWPORT = (1280, 800)
 
 # Windowless hidden targets (Target.createTarget({hidden: true})) have no OS compositor
@@ -1866,16 +1870,321 @@ class OwnerChromeHiddenSecondaryManager:
             raise OwnerChromeSecondaryError("TARGET_NOT_OWNED", "target belongs to another agent/task", tab_id=tab_or_target_id)
         return rec
 
-    def _eval(self, rec: dict[str, Any], expression: str, timeout_s: float = 10.0) -> Any:
+    def _eval_in_session(self, session_id: str, expression: str, timeout_s: float = 10.0) -> Any:
         res = self._cdp.send(
             "Runtime.evaluate",
             {"expression": expression, "returnByValue": True, "awaitPromise": True},
-            session_id=rec["session_id"],
+            session_id=session_id,
             timeout=timeout_s,
         )
         if "exceptionDetails" in res:
             raise OwnerChromeSecondaryError("SCRIPT_FAILED", "page script threw an exception", attempted=True, retry_safe=False)
         return res.get("result", {}).get("value")
+
+    def _eval(self, rec: dict[str, Any], expression: str, timeout_s: float = 10.0) -> Any:
+        return self._eval_in_session(rec["session_id"], expression, timeout_s=timeout_s)
+
+    def _eval_in_frame(
+        self,
+        rec: dict[str, Any],
+        frame: dict[str, Any] | None,
+        expression: str,
+        timeout_s: float = 10.0,
+    ) -> Any:
+        """Evaluate a JS expression in the main frame, a cross-origin OOPIF, or a same-origin iframe."""
+        if frame is None or frame.get("kind", "main") == "main":
+            return self._eval(rec, expression, timeout_s=timeout_s)
+        kind = str(frame.get("kind") or "")
+        if kind == "oopif":
+            target_id = str(frame.get("target_id") or frame.get("frame_id") or "")
+            if not target_id:
+                raise OwnerChromeSecondaryError("FRAME_UNAVAILABLE", "missing OOPIF target_id", attempted=False)
+            attached = self._cdp.send(
+                "Target.attachToTarget",
+                {"targetId": target_id, "flatten": True},
+                timeout=min(timeout_s, 5.0),
+            )
+            child_sid = attached.get("sessionId")
+            if not isinstance(child_sid, str) or not child_sid:
+                raise OwnerChromeSecondaryError("FRAME_UNAVAILABLE", "failed to attach to OOPIF iframe", attempted=False)
+            try:
+                try:
+                    self._eval_in_session(child_sid, _HIDDEN_TARGET_LIVENESS_JS, timeout_s=min(timeout_s, 2.0))
+                except OwnerChromeSecondaryError:
+                    pass
+                return self._eval_in_session(child_sid, expression, timeout_s=timeout_s)
+            finally:
+                try:
+                    self._cdp.send("Target.detachFromTarget", {"sessionId": child_sid}, timeout=2.0)
+                except Exception:
+                    pass
+        if kind == "same_origin":
+            frame_id = str(frame.get("frame_id") or "")
+            if not frame_id:
+                raise OwnerChromeSecondaryError("FRAME_UNAVAILABLE", "missing same-origin frame_id", attempted=False)
+            owner_target_id = str(frame.get("owner_target_id") or rec["target_id"])
+            parent_sid = rec["session_id"]
+            detach_parent = False
+            if owner_target_id != rec["target_id"]:
+                att = self._cdp.send(
+                    "Target.attachToTarget",
+                    {"targetId": owner_target_id, "flatten": True},
+                    timeout=min(timeout_s, 5.0),
+                )
+                parent_sid = att.get("sessionId")
+                if not isinstance(parent_sid, str) or not parent_sid:
+                    raise OwnerChromeSecondaryError("FRAME_UNAVAILABLE", "failed to attach to owner OOPIF", attempted=False)
+                detach_parent = True
+            obj_id: str | None = None
+            try:
+                owner_res = self._cdp.send(
+                    "DOM.getFrameOwner",
+                    {"frameId": frame_id},
+                    session_id=parent_sid,
+                    timeout=min(timeout_s, 5.0),
+                )
+                bnid = owner_res.get("backendNodeId")
+                if not isinstance(bnid, int):
+                    raise OwnerChromeSecondaryError("FRAME_UNAVAILABLE", "frame owner backendNodeId missing", attempted=False)
+                desc = self._cdp.send(
+                    "DOM.describeNode",
+                    {"backendNodeId": bnid, "depth": 1},
+                    session_id=parent_sid,
+                    timeout=min(timeout_s, 5.0),
+                )
+                cdoc = (desc.get("node") or {}).get("contentDocument") or {}
+                cdoc_bnid = cdoc.get("backendNodeId")
+                if not isinstance(cdoc_bnid, int):
+                    raise OwnerChromeSecondaryError("FRAME_UNAVAILABLE", "iframe contentDocument unavailable", attempted=False)
+                resolved = self._cdp.send(
+                    "DOM.resolveNode",
+                    {"backendNodeId": cdoc_bnid},
+                    session_id=parent_sid,
+                    timeout=min(timeout_s, 5.0),
+                )
+                obj_id = (resolved.get("object") or {}).get("objectId")
+                if not isinstance(obj_id, str) or not obj_id:
+                    raise OwnerChromeSecondaryError("FRAME_UNAVAILABLE", "failed to resolve iframe contentDocument", attempted=False)
+                fn_decl = (
+                    "async function(){"
+                    "const document=this;"
+                    "const window=document.defaultView||globalThis;"
+                    "const location=window.location;"
+                    "const getComputedStyle=typeof window.getComputedStyle==='function'?window.getComputedStyle.bind(window):globalThis.getComputedStyle;"
+                    "const HTMLInputElement=window.HTMLInputElement||globalThis.HTMLInputElement;"
+                    "const HTMLTextAreaElement=window.HTMLTextAreaElement||globalThis.HTMLTextAreaElement;"
+                    "const InputEvent=window.InputEvent||globalThis.InputEvent;"
+                    "const Event=window.Event||globalThis.Event;"
+                    "const KeyboardEvent=window.KeyboardEvent||globalThis.KeyboardEvent;"
+                    "const PointerEvent=window.PointerEvent||globalThis.PointerEvent;"
+                    "const MouseEvent=window.MouseEvent||globalThis.MouseEvent;"
+                    f"return ({expression});"
+                    "}"
+                )
+                res = self._cdp.send(
+                    "Runtime.callFunctionOn",
+                    {
+                        "objectId": obj_id,
+                        "functionDeclaration": fn_decl,
+                        "returnByValue": True,
+                        "awaitPromise": True,
+                    },
+                    session_id=parent_sid,
+                    timeout=timeout_s,
+                )
+                if "exceptionDetails" in res:
+                    raise OwnerChromeSecondaryError("SCRIPT_FAILED", "frame script threw an exception", attempted=True, retry_safe=False)
+                return res.get("result", {}).get("value")
+            finally:
+                if obj_id:
+                    try:
+                        self._cdp.send("Runtime.releaseObject", {"objectId": obj_id}, session_id=parent_sid, timeout=2.0)
+                    except Exception:
+                        pass
+                if detach_parent and isinstance(parent_sid, str):
+                    try:
+                        self._cdp.send("Target.detachFromTarget", {"sessionId": parent_sid}, timeout=2.0)
+                    except Exception:
+                        pass
+        raise OwnerChromeSecondaryError("FRAME_UNAVAILABLE", f"unsupported frame kind: {kind}", attempted=False)
+
+    def _discover_frames(self, rec: dict[str, Any], *, timeout_s: float = 5.0) -> list[dict[str, Any]]:
+        """Discover main frame plus all same-origin subframes and cross-origin OOPIFs owned by this target."""
+        main_frame: dict[str, Any] = {
+            "frame_id": str(rec.get("target_id") or ""),
+            "kind": "main",
+            "target_id": str(rec.get("target_id") or ""),
+            "owner_target_id": str(rec.get("target_id") or ""),
+            "url": str(rec.get("url") or ""),
+            "parent_frame_id": None,
+            "cross_origin": False,
+        }
+        if not self._cdp.connected() or not rec.get("session_id"):
+            return [main_frame]
+
+        owned_ids: set[str] = {fid for fid in (main_frame["target_id"], main_frame["frame_id"]) if fid}
+        same_origin_frames: list[dict[str, Any]] = []
+
+        def walk_frame_tree(node: dict[str, Any], *, owner_target_id: str, is_root: bool) -> None:
+            if not isinstance(node, dict):
+                return
+            frame = node.get("frame")
+            if isinstance(frame, dict):
+                fid = str(frame.get("id") or "")
+                furl = str(frame.get("url") or "")
+                if fid:
+                    owned_ids.add(fid)
+                    if is_root and owner_target_id == main_frame["target_id"]:
+                        main_frame["frame_id"] = fid
+                        if furl:
+                            main_frame["url"] = furl
+                    elif not is_root and len(same_origin_frames) < MAX_FRAMES_PER_TARGET:
+                        same_origin_frames.append({
+                            "frame_id": fid,
+                            "kind": "same_origin",
+                            "target_id": owner_target_id,
+                            "owner_target_id": owner_target_id,
+                            "url": furl,
+                            "name": str(frame.get("name") or ""),
+                            "parent_frame_id": str(frame.get("parentId") or owner_target_id),
+                            "cross_origin": False,
+                        })
+            for child in node.get("childFrames") or []:
+                if isinstance(child, dict):
+                    walk_frame_tree(child, owner_target_id=owner_target_id, is_root=False)
+
+        try:
+            ft_res = self._cdp.send("Page.getFrameTree", {}, session_id=rec["session_id"], timeout=min(timeout_s, 3.0))
+            if isinstance(ft_res.get("frameTree"), dict):
+                walk_frame_tree(ft_res["frameTree"], owner_target_id=main_frame["target_id"], is_root=True)
+        except OwnerChromeSecondaryError:
+            pass
+
+        oopif_frames: list[dict[str, Any]] = []
+        seen_oopifs: set[str] = set()
+        try:
+            target_infos = self._cdp.send("Target.getTargets", {}, timeout=min(timeout_s, 3.0)).get("targetInfos") or []
+            iframe_targets = [
+                info for info in target_infos
+                if isinstance(info, dict) and info.get("type") == "iframe" and isinstance(info.get("targetId"), str)
+            ]
+            changed = True
+            while changed and len(oopif_frames) < MAX_FRAMES_PER_TARGET:
+                changed = False
+                for info in iframe_targets:
+                    tid = str(info.get("targetId") or "")
+                    if not tid or tid in seen_oopifs:
+                        continue
+                    pid = str(info.get("parentId") or "")
+                    pfid = str(info.get("parentFrameId") or "")
+                    if pid in owned_ids or pfid in owned_ids:
+                        seen_oopifs.add(tid)
+                        owned_ids.add(tid)
+                        changed = True
+                        oopif_frames.append({
+                            "frame_id": tid,
+                            "kind": "oopif",
+                            "target_id": tid,
+                            "owner_target_id": tid,
+                            "url": str(info.get("url") or ""),
+                            "title": str(info.get("title") or ""),
+                            "parent_frame_id": pfid or pid or main_frame["frame_id"],
+                            "cross_origin": True,
+                        })
+                        if len(oopif_frames) >= MAX_FRAMES_PER_TARGET:
+                            break
+        except OwnerChromeSecondaryError:
+            pass
+
+        filtered_same = [f for f in same_origin_frames if f["frame_id"] not in seen_oopifs]
+        return [main_frame, *filtered_same, *oopif_frames][:MAX_FRAMES_PER_TARGET + 1]
+
+    def _resolve_frame(
+        self,
+        rec: dict[str, Any],
+        *,
+        frame_id: str | None = None,
+        frame_url: str | None = None,
+        timeout_s: float = 5.0,
+    ) -> dict[str, Any]:
+        if frame_id is not None and (not isinstance(frame_id, str) or not frame_id.strip() or len(frame_id) > 256):
+            raise OwnerChromeSecondaryError("FRAME_INVALID", "invalid frame_id", attempted=False)
+        if frame_url is not None and (not isinstance(frame_url, str) or not frame_url.strip() or len(frame_url) > 8192):
+            raise OwnerChromeSecondaryError("FRAME_INVALID", "invalid frame_url", attempted=False)
+        want_id = frame_id.strip() if isinstance(frame_id, str) else None
+        want_url = frame_url.strip() if isinstance(frame_url, str) else None
+        frames = self._discover_frames(rec, timeout_s=timeout_s)
+        if want_id:
+            matches = [f for f in frames if f.get("frame_id") == want_id or f.get("target_id") == want_id]
+            if not matches:
+                raise OwnerChromeSecondaryError("FRAME_NOT_FOUND", "no matching frame in owned hidden target", frame_id=want_id, attempted=False)
+            chosen = matches[0]
+            if want_url and want_url != chosen.get("url") and want_url not in str(chosen.get("url") or ""):
+                raise OwnerChromeSecondaryError(
+                    "FRAME_NOT_FOUND",
+                    "frame_id does not match requested frame_url",
+                    frame_id=want_id,
+                    frame_url=want_url,
+                    actual_url=chosen.get("url"),
+                    attempted=False,
+                )
+            return chosen
+        if want_url:
+            exact = [f for f in frames if str(f.get("url") or "") == want_url]
+            if len(exact) == 1:
+                return exact[0]
+            if len(exact) > 1:
+                raise OwnerChromeSecondaryError("FRAME_AMBIGUOUS", "multiple frames match frame_url; pass frame_id", frame_url=want_url, attempted=False)
+            partial = [f for f in frames if want_url in str(f.get("url") or "")]
+            if len(partial) == 1:
+                return partial[0]
+            if len(partial) > 1:
+                raise OwnerChromeSecondaryError("FRAME_AMBIGUOUS", "multiple frames contain frame_url; pass frame_id", frame_url=want_url, attempted=False)
+            raise OwnerChromeSecondaryError("FRAME_NOT_FOUND", "no frame matches frame_url", frame_url=want_url, attempted=False)
+        return frames[0]
+
+    def resolve_frame_url(
+        self,
+        owner: str,
+        tab_or_target_id: Any,
+        *,
+        frame_id: str | None = None,
+        frame_url: str | None = None,
+    ) -> str | None:
+        """Resolve the current URL of a requested frame inside an owned hidden target (for Hub policy checks)."""
+        with self._lock:
+            rec = self._require_target(owner, tab_or_target_id)
+            frame = self._resolve_frame(rec, frame_id=frame_id, frame_url=frame_url, timeout_s=3.0)
+            url = str(frame.get("url") or "")
+            if url:
+                return url
+            if frame.get("kind") != "main":
+                try:
+                    live = self._eval_in_frame(rec, frame, "({url:location.href})", timeout_s=2.0)
+                    if isinstance(live, dict) and live.get("url"):
+                        return str(live["url"])
+                except OwnerChromeSecondaryError:
+                    pass
+            return url or None
+
+    @staticmethod
+    def _observe_script(token: str, max_controls: int = MAX_CONTROLS_MAIN) -> str:
+        return (
+            "(()=>{const isSensitive=e=>{const t=String(e.type||'').toLowerCase();"
+            "if(t==='password')return true;"
+            "const ac=String(e.getAttribute&&e.getAttribute('autocomplete')||'').toLowerCase().trim();"
+            "return !!ac&&ac.split(/\\s+/).some(k=>k==='current-password'||k==='new-password'||k==='one-time-code'||k.startsWith('cc-'));};"
+            "const nodes=[...document.querySelectorAll('input,textarea,button,select,a,[role=button],[contenteditable=true]')]"
+            f".filter(e=>e.getClientRects().length).slice(0,{int(max_controls)});"
+            f"window.__ffhsec={{token:{json.dumps(token)},nodes}};"
+            f"return {{url:location.href,title:document.title,text:({_dom_text_value_expr('document.body')}).slice(0,16000),"
+            "controls:nodes.map((e,i)=>({ref:String(i),tag:e.tagName.toLowerCase(),type:e.type||'',id:e.id,"
+            "name:e.getAttribute('aria-label')||e.labels?.[0]?.innerText||e.innerText||e.name||'',"
+            "value:isSensitive(e)?'[REDACTED_PASSWORD]':(e.isContentEditable?(e.textContent??''):(e.value??null)),"
+            "checked:(e.type==='checkbox'||e.type==='radio')?!!e.checked:null,"
+            "selected_text:e.tagName==='SELECT'?(e.selectedOptions?.[0]?.textContent?.trim()??null):null,"
+            "readonly:!!e.readOnly,disabled:!!e.disabled}))}})()"
+        )
 
     def _describe(self, rec: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -1910,62 +2219,111 @@ class OwnerChromeHiddenSecondaryManager:
                 retry_safe=False,
             )
 
-    def _check_postcondition(self, rec: dict[str, Any], condition: dict[str, Any], timeout_s: float = 8.0) -> bool:
+    def _check_postcondition(
+        self,
+        rec: dict[str, Any],
+        condition: dict[str, Any],
+        timeout_s: float = 8.0,
+        *,
+        frame: dict[str, Any] | None = None,
+        frame_id: str | None = None,
+        frame_url: str | None = None,
+        check_child_frames: bool = False,
+    ) -> bool:
         if not isinstance(condition, dict):
             raise OwnerChromeSecondaryError("POSTCONDITION_REQUIRED", "postcondition dict is required", attempted=False)
         deadline = time.monotonic() + min(max(float(timeout_s), 0.2), 30.0)
 
-        def eval_once() -> bool:
+        def eval_in(target_frame: dict[str, Any] | None) -> bool:
+            def run(expr: str) -> Any:
+                if target_frame is None or target_frame.get("kind", "main") == "main":
+                    return self._eval(rec, expr)
+                return self._eval_in_frame(rec, target_frame, expr, timeout_s=min(float(timeout_s), 5.0))
+
             ctype = condition.get("type")
             if ctype == "text_includes" and isinstance(condition.get("value"), str):
-                return self._eval(rec, f"{_dom_text_value_expr('document.body')}.includes({json.dumps(condition['value'])})") is True
+                return run(f"{_dom_text_value_expr('document.body')}.includes({json.dumps(condition['value'])})") is True
             if ctype == "url_equals" and isinstance(condition.get("value"), str):
-                return self._eval(rec, f"location.href==={json.dumps(condition['value'])}") is True
+                return run(f"location.href==={json.dumps(condition['value'])}") is True
             if ctype == "url_contains" and isinstance(condition.get("value"), str):
-                return self._eval(rec, f"location.href.includes({json.dumps(condition['value'])})") is True
+                return run(f"location.href.includes({json.dumps(condition['value'])})") is True
             if ctype == "value_equals" and isinstance(condition.get("selector"), str) and isinstance(condition.get("value"), str):
                 expr = (
                     f"(()=>{{const n=document.querySelectorAll({json.dumps(condition['selector'])});"
                     f"return n.length===1&&String(n[0].value??'')==={json.dumps(condition['value'])};}})()"
                 )
-                return self._eval(rec, expr) is True
+                return run(expr) is True
             if ctype == "checked_equals" and isinstance(condition.get("selector"), str) and type(condition.get("checked")) is bool:
                 expr = (
                     f"(()=>{{const n=document.querySelectorAll({json.dumps(condition['selector'])});"
                     f"return n.length===1&&Boolean(n[0].checked)==={json.dumps(condition['checked'])};}})()"
                 )
-                return self._eval(rec, expr) is True
+                return run(expr) is True
             if isinstance(condition.get("text_present"), str):
-                return self._eval(rec, f"{_dom_text_value_expr('document.body')}.includes({json.dumps(condition['text_present'])})") is True
+                return run(f"{_dom_text_value_expr('document.body')}.includes({json.dumps(condition['text_present'])})") is True
             if isinstance(condition.get("text_absent"), str):
-                return self._eval(rec, f"!({_dom_text_value_expr('document.body')}).includes({json.dumps(condition['text_absent'])})") is True
+                return run(f"!({_dom_text_value_expr('document.body')}).includes({json.dumps(condition['text_absent'])})") is True
             if isinstance(condition.get("url_contains"), str):
-                return self._eval(rec, f"location.href.includes({json.dumps(condition['url_contains'])})") is True
+                return run(f"location.href.includes({json.dumps(condition['url_contains'])})") is True
             if isinstance(condition.get("target"), dict) and isinstance(condition["target"].get("selector"), str):
                 sel = condition["target"]["selector"]
                 if condition.get("state") == "absent":
-                    return self._eval(rec, f"document.querySelectorAll({json.dumps(sel)}).length===0") is True
+                    return run(f"document.querySelectorAll({json.dumps(sel)}).length===0") is True
                 if isinstance(condition.get("value"), str):
                     expr = (
                         f"(()=>{{const n=document.querySelectorAll({json.dumps(sel)});"
                         f"return n.length===1&&String(n[0].value??'')==={json.dumps(condition['value'])};}})()"
                     )
-                    return self._eval(rec, expr) is True
+                    return run(expr) is True
                 if type(condition.get("checked")) is bool:
                     expr = (
                         f"(()=>{{const n=document.querySelectorAll({json.dumps(sel)});"
                         f"return n.length===1&&Boolean(n[0].checked)==={json.dumps(condition['checked'])};}})()"
                     )
-                    return self._eval(rec, expr) is True
-                return self._eval(rec, f"document.querySelectorAll({json.dumps(sel)}).length===1") is True
+                    return run(expr) is True
+                return run(f"document.querySelectorAll({json.dumps(sel)}).length===1") is True
             raise OwnerChromeSecondaryError("POSTCONDITION_INVALID", "unsupported postcondition format", attempted=False)
+
+        is_negative = (
+            isinstance(condition.get("text_absent"), str)
+            or (isinstance(condition.get("target"), dict) and condition.get("state") == "absent")
+        )
+
+        def eval_once() -> bool:
+            if frame_id is not None or frame_url is not None:
+                try:
+                    resolved = self._resolve_frame(rec, frame_id=frame_id, frame_url=frame_url, timeout_s=3.0)
+                except OwnerChromeSecondaryError as exc:
+                    if exc.code == "FRAME_NOT_FOUND":
+                        return False
+                    raise
+                return eval_in(resolved)
+            if frame is not None and frame.get("kind", "main") != "main":
+                if is_negative:
+                    return eval_in(frame)
+                if eval_in(None):
+                    return True
+                return eval_in(frame)
+            if eval_in(None):
+                return True
+            if check_child_frames and not is_negative and self._cdp.connected():
+                for cf in self._discover_frames(rec, timeout_s=3.0):
+                    if cf.get("kind") == "main":
+                        continue
+                    try:
+                        if eval_in(cf):
+                            return True
+                    except OwnerChromeSecondaryError as exc:
+                        if exc.code not in {"SCRIPT_FAILED", "OWNER_CHROME_CDP_REJECTED", "FRAME_UNAVAILABLE"}:
+                            raise
+            return False
 
         while True:
             try:
                 if eval_once():
                     return True
             except OwnerChromeSecondaryError as exc:
-                if exc.code not in {"SCRIPT_FAILED", "OWNER_CHROME_CDP_REJECTED"}:
+                if exc.code not in {"SCRIPT_FAILED", "OWNER_CHROME_CDP_REJECTED", "FRAME_UNAVAILABLE"}:
                     raise
             if time.monotonic() >= deadline:
                 return False
@@ -2286,6 +2644,7 @@ class OwnerChromeHiddenSecondaryManager:
                         "url": "about:blank",
                         "title": "",
                         "snapshot": None,
+                        "snapshot_refs": {},
                         "viewport": {"width": width, "height": height},
                         "created_at": time.time(),
                     }
@@ -2425,6 +2784,7 @@ class OwnerChromeHiddenSecondaryManager:
                 )
                 nav = self._cdp.send("Page.navigate", {"url": url}, session_id=rec["session_id"], timeout=min(timeout, 15.0))
                 rec["snapshot"] = None
+                rec["snapshot_refs"] = {}
                 if nav.get("errorText"):
                     raise OwnerChromeSecondaryError("NAVIGATION_FAILED", str(nav["errorText"]), attempted=True, retry_safe=False)
                 dl = time.monotonic() + min(max(float(args.get("timeout_ms", 10000)) / 1000.0, 0.5), 25.0)
@@ -2472,6 +2832,7 @@ class OwnerChromeHiddenSecondaryManager:
                     timeout=min(timeout, 15.0),
                 )
                 rec["snapshot"] = None
+                rec["snapshot_refs"] = {}
                 dl = time.monotonic() + min(max(float(args.get("timeout_ms", 10000)) / 1000.0, 1.0), 30.0)
                 reloaded = False
                 while time.monotonic() < dl:
@@ -2508,7 +2869,16 @@ class OwnerChromeHiddenSecondaryManager:
                 self._check_expected_host(rec, args.get("expected_host"))
                 condition = args.get("condition")
                 t_s = min(max(float(args.get("timeout_ms", 5000)) / 1000.0, 0.2), 30.0)
-                ok = self._check_postcondition(rec, condition, timeout_s=t_s)
+                req_frame_id = args.get("frame_id")
+                req_frame_url = args.get("frame_url")
+                ok = self._check_postcondition(
+                    rec,
+                    condition,
+                    timeout_s=t_s,
+                    frame_id=req_frame_id if isinstance(req_frame_id, str) and req_frame_id else None,
+                    frame_url=req_frame_url if isinstance(req_frame_url, str) and req_frame_url else None,
+                    check_child_frames=True,
+                )
                 if not ok:
                     raise OwnerChromeSecondaryError("WAIT_TIMEOUT", "the condition did not become true", retry_safe=True)
                 return {
@@ -2521,29 +2891,79 @@ class OwnerChromeHiddenSecondaryManager:
 
             if op == "observe":
                 token = uuid.uuid4().hex
-                script = (
-                    "(()=>{const isSensitive=e=>{const t=String(e.type||'').toLowerCase();"
-                    "if(t==='password')return true;"
-                    "const ac=String(e.getAttribute&&e.getAttribute('autocomplete')||'').toLowerCase().trim();"
-                    "return !!ac&&ac.split(/\\s+/).some(k=>k==='current-password'||k==='new-password'||k==='one-time-code'||k.startsWith('cc-'));};"
-                    "const nodes=[...document.querySelectorAll('input,textarea,button,select,a,[role=button],[contenteditable=true]')]"
-                    ".filter(e=>e.getClientRects().length).slice(0,128);"
-                    f"window.__ffhsec={{token:{json.dumps(token)},nodes}};"
-                    f"return {{url:location.href,title:document.title,text:({_dom_text_value_expr('document.body')}).slice(0,16000),"
-                    "controls:nodes.map((e,i)=>({ref:String(i),tag:e.tagName.toLowerCase(),type:e.type||'',id:e.id,"
-                    "name:e.getAttribute('aria-label')||e.labels?.[0]?.innerText||e.innerText||e.name||'',"
-                    "value:isSensitive(e)?'[REDACTED_PASSWORD]':(e.isContentEditable?(e.textContent??''):(e.value??null)),"
-                    "checked:(e.type==='checkbox'||e.type==='radio')?!!e.checked:null,"
-                    "selected_text:e.tagName==='SELECT'?(e.selectedOptions?.[0]?.textContent?.trim()??null):null,"
-                    "readonly:!!e.readOnly,disabled:!!e.disabled}))}})()"
+                req_frame_id = args.get("frame_id")
+                req_frame_url = args.get("frame_url")
+                include_frames = args.get("include_frames", True) is not False
+                has_explicit_frame = (
+                    (isinstance(req_frame_id, str) and bool(req_frame_id.strip()))
+                    or (isinstance(req_frame_url, str) and bool(req_frame_url.strip()))
                 )
+                script = self._observe_script(token, MAX_CONTROLS_MAIN)
+                snapshot_refs: dict[str, dict[str, Any]] = {}
+
+                if has_explicit_frame:
+                    chosen_frame = self._resolve_frame(
+                        rec,
+                        frame_id=req_frame_id if isinstance(req_frame_id, str) else None,
+                        frame_url=req_frame_url if isinstance(req_frame_url, str) else None,
+                        timeout_s=min(timeout, 5.0),
+                    )
+                    data = self._eval_in_frame(rec, chosen_frame, script, timeout_s=min(timeout, 10.0))
+                    if not isinstance(data, dict):
+                        raise OwnerChromeSecondaryError("OBSERVE_FAILED", "frame observe returned invalid result", attempted=True, retry_safe=False)
+                    rec["snapshot"] = token
+                    frame_url_val = str(data.get("url") or chosen_frame.get("url") or "")
+                    frame_title_val = str(data.get("title") or "")
+                    if chosen_frame.get("kind") == "main":
+                        rec["url"] = frame_url_val or rec["url"]
+                        rec["title"] = frame_title_val or rec["title"]
+                    else:
+                        chosen_frame = {**chosen_frame, "url": frame_url_val}
+                    controls = list(data.get("controls", []))
+                    for idx, control in enumerate(controls):
+                        ref_str = str(control.get("ref") if control.get("ref") is not None else idx)
+                        name = control.get("name")
+                        if chosen_frame.get("kind") != "main":
+                            control["frame_id"] = chosen_frame["frame_id"]
+                            control["frame_url"] = frame_url_val
+                            control["cross_origin"] = bool(chosen_frame.get("cross_origin"))
+                            snapshot_refs[ref_str] = {"frame": chosen_frame, "local_ref": ref_str}
+                        if isinstance(name, str) and name.strip() and len(name.strip()) <= 512:
+                            loc: dict[str, Any] = {
+                                "accessible_name": name.strip(),
+                                "tag": control.get("tag"),
+                                "type": control.get("type", ""),
+                                "document_url": frame_url_val or rec["url"],
+                            }
+                            if chosen_frame.get("kind") != "main":
+                                loc["frame_id"] = chosen_frame["frame_id"]
+                            control["locator"] = loc
+                    rec["snapshot_refs"] = snapshot_refs
+                    out = {
+                        **data,
+                        "url": rec["url"],
+                        "title": rec["title"],
+                        "controls": controls,
+                        "snapshot": token,
+                        "tab_id": rec["tab_id"],
+                        "target_id": rec["target_id"],
+                        "route": ROUTE_NAME,
+                    }
+                    if chosen_frame.get("kind") != "main":
+                        out["frame_id"] = chosen_frame["frame_id"]
+                        out["frame_url"] = frame_url_val
+                        out["frame_title"] = frame_title_val
+                        out["cross_origin"] = bool(chosen_frame.get("cross_origin"))
+                    return out
+
                 data = self._eval(rec, script, timeout_s=min(timeout, 10.0))
                 rec["snapshot"] = token
                 rec["url"] = str(data.get("url") or rec["url"])
                 rec["title"] = str(data.get("title") or rec["title"])
+                controls = list(data.get("controls", []))
                 # Supply snapshot-independent targets for explicitly named controls.
                 # Anonymous and overly long names keep the original strict ref contract.
-                for control in data.get("controls", []):
+                for control in controls:
                     name = control.get("name")
                     if isinstance(name, str) and name.strip() and len(name.strip()) <= 512:
                         control["locator"] = {
@@ -2552,13 +2972,95 @@ class OwnerChromeHiddenSecondaryManager:
                             "type": control.get("type", ""),
                             "document_url": rec["url"],
                         }
-                return {**data, "snapshot": token, "tab_id": rec["tab_id"], "target_id": rec["target_id"], "route": ROUTE_NAME}
+
+                frame_summaries: list[dict[str, Any]] = []
+                extra_text_chunks: list[str] = []
+                if include_frames and self._cdp.connected():
+                    child_frames = [f for f in self._discover_frames(rec, timeout_s=min(timeout, 5.0)) if f.get("kind") != "main"]
+                    next_ref = len(controls)
+                    child_script = self._observe_script(token, MAX_CONTROLS_PER_CHILD_FRAME)
+                    for cf in child_frames:
+                        try:
+                            cdata = self._eval_in_frame(rec, cf, child_script, timeout_s=min(timeout, 5.0))
+                        except OwnerChromeSecondaryError:
+                            frame_summaries.append({
+                                "frame_id": cf["frame_id"],
+                                "url": str(cf.get("url") or ""),
+                                "title": str(cf.get("title") or ""),
+                                "kind": cf["kind"],
+                                "cross_origin": bool(cf.get("cross_origin")),
+                                "control_count": 0,
+                                "accessible": False,
+                            })
+                            continue
+                        if not isinstance(cdata, dict):
+                            continue
+                        curl = str(cdata.get("url") or cf.get("url") or "")
+                        ctitle = str(cdata.get("title") or cf.get("title") or "")
+                        cf_live = {**cf, "url": curl, "title": ctitle}
+                        c_controls = list(cdata.get("controls") or [])
+                        ctext = str(cdata.get("text") or "").strip()
+                        frame_summaries.append({
+                            "frame_id": cf_live["frame_id"],
+                            "url": curl,
+                            "title": ctitle,
+                            "kind": cf_live["kind"],
+                            "cross_origin": bool(cf_live.get("cross_origin")),
+                            "control_count": len(c_controls),
+                            "accessible": True,
+                        })
+                        if ctext:
+                            extra_text_chunks.append(f"\n\n[iframe: {curl or cf_live['frame_id']}]\n{ctext[:4000]}")
+                        for c_idx, ctrl in enumerate(c_controls):
+                            if len(controls) >= MAX_CONTROLS_TOTAL:
+                                break
+                            local_ref = str(ctrl.get("ref") if ctrl.get("ref") is not None else c_idx)
+                            global_ref = str(next_ref)
+                            next_ref += 1
+                            merged_ctrl = {
+                                **ctrl,
+                                "ref": global_ref,
+                                "frame_id": cf_live["frame_id"],
+                                "frame_url": curl,
+                                "cross_origin": bool(cf_live.get("cross_origin")),
+                            }
+                            cname = merged_ctrl.get("name")
+                            if isinstance(cname, str) and cname.strip() and len(cname.strip()) <= 512:
+                                merged_ctrl["locator"] = {
+                                    "accessible_name": cname.strip(),
+                                    "tag": merged_ctrl.get("tag"),
+                                    "type": merged_ctrl.get("type", ""),
+                                    "document_url": curl,
+                                    "frame_id": cf_live["frame_id"],
+                                }
+                            snapshot_refs[global_ref] = {"frame": cf_live, "local_ref": local_ref}
+                            controls.append(merged_ctrl)
+
+                rec["snapshot_refs"] = snapshot_refs
+                result_data = {**data, "controls": controls}
+                if extra_text_chunks:
+                    base_text = str(result_data.get("text") or "")
+                    result_data["text"] = (base_text + "".join(extra_text_chunks))[:24000]
+                if frame_summaries:
+                    result_data["frames"] = frame_summaries
+                return {**result_data, "snapshot": token, "tab_id": rec["tab_id"], "target_id": rec["target_id"], "route": ROUTE_NAME}
 
             if op == "read":
                 limit = min(max(int(args.get("max_chars", 32000)), 256), 200000)
                 selector = args.get("selector")
                 if not selector and isinstance(args.get("target"), dict) and isinstance(args["target"].get("selector"), str):
                     selector = args["target"]["selector"]
+                req_frame_id = args.get("frame_id")
+                req_frame_url = args.get("frame_url")
+                if not req_frame_id and isinstance(args.get("target"), dict) and isinstance(args["target"].get("frame_id"), str):
+                    req_frame_id = args["target"]["frame_id"]
+                if not req_frame_url and isinstance(args.get("target"), dict) and isinstance(args["target"].get("frame_url"), str):
+                    req_frame_url = args["target"]["frame_url"]
+                include_frames = args.get("include_frames", True) is not False
+                has_explicit_frame = (
+                    (isinstance(req_frame_id, str) and bool(req_frame_id.strip()))
+                    or (isinstance(req_frame_url, str) and bool(req_frame_url.strip()))
+                )
                 if isinstance(selector, str) and selector:
                     expr = (
                         f"(()=>{{const e=document.querySelector({json.dumps(selector)});"
@@ -2590,7 +3092,19 @@ class OwnerChromeHiddenSecondaryManager:
                         "found:Boolean(e),tag_name:e?String(e.tagName||'').toUpperCase():null,"
                         "text_source:e?(useVisible?'innerText':'textContent'):'none'};})()"
                     )
-                data = self._eval(rec, expr, timeout_s=min(timeout, 10.0))
+
+                matched_frame: dict[str, Any] | None = None
+                if has_explicit_frame:
+                    matched_frame = self._resolve_frame(
+                        rec,
+                        frame_id=req_frame_id if isinstance(req_frame_id, str) else None,
+                        frame_url=req_frame_url if isinstance(req_frame_url, str) else None,
+                        timeout_s=min(timeout, 5.0),
+                    )
+                    data = self._eval_in_frame(rec, matched_frame, expr, timeout_s=min(timeout, 10.0))
+                else:
+                    data = self._eval(rec, expr, timeout_s=min(timeout, 10.0))
+
                 if not isinstance(data, dict):
                     raise OwnerChromeSecondaryError(
                         "READ_RESULT_INVALID",
@@ -2598,10 +3112,58 @@ class OwnerChromeHiddenSecondaryManager:
                         attempted=True,
                         retry_safe=False,
                     )
+
+                if matched_frame is None or matched_frame.get("kind") == "main":
+                    rec["url"] = str(data.get("url") or rec["url"])
+                    rec["title"] = str(data.get("title") or rec["title"])
+
+                frame_meta_list: list[dict[str, Any]] = []
+                if not has_explicit_frame and include_frames and self._cdp.connected():
+                    if isinstance(selector, str) and selector and not data.get("found"):
+                        for cf in self._discover_frames(rec, timeout_s=min(timeout, 5.0)):
+                            if cf.get("kind") == "main":
+                                continue
+                            try:
+                                cdata = self._eval_in_frame(rec, cf, expr, timeout_s=min(timeout, 5.0))
+                            except OwnerChromeSecondaryError:
+                                continue
+                            if isinstance(cdata, dict) and cdata.get("found"):
+                                data = cdata
+                                matched_frame = {**cf, "url": str(cdata.get("url") or cf.get("url") or "")}
+                                break
+                    elif not (isinstance(selector, str) and selector):
+                        chunks: list[str] = []
+                        for cf in self._discover_frames(rec, timeout_s=min(timeout, 5.0)):
+                            if cf.get("kind") == "main":
+                                continue
+                            try:
+                                cdata = self._eval_in_frame(rec, cf, expr, timeout_s=min(timeout, 5.0))
+                            except OwnerChromeSecondaryError:
+                                continue
+                            if not isinstance(cdata, dict):
+                                continue
+                            curl = str(cdata.get("url") or cf.get("url") or "")
+                            ctext = str(cdata.get("text") or "").strip()
+                            frame_meta_list.append({
+                                "frame_id": cf["frame_id"],
+                                "url": curl,
+                                "kind": cf["kind"],
+                                "cross_origin": bool(cf.get("cross_origin")),
+                                "text_length": len(ctext),
+                            })
+                            if ctext:
+                                chunks.append(f"\n\n[iframe: {curl or cf['frame_id']}]\n{ctext}")
+                        if chunks:
+                            data = {**data, "text": str(data.get("text") or "") + "".join(chunks)}
+
                 text = str(data.get("text") or "")
-                rec["url"] = str(data.get("url") or rec["url"])
-                rec["title"] = str(data.get("title") or rec["title"])
                 extra = {k: data[k] for k in ("value", "checked", "selected", "found", "tag_name", "text_source") if k in data}
+                if matched_frame is not None and matched_frame.get("kind") != "main":
+                    extra["frame_id"] = matched_frame["frame_id"]
+                    extra["frame_url"] = str(data.get("url") or matched_frame.get("url") or "")
+                    extra["cross_origin"] = bool(matched_frame.get("cross_origin"))
+                if frame_meta_list:
+                    extra["frames"] = frame_meta_list
                 return {
                     "tab_id": rec["tab_id"],
                     "target_id": rec["target_id"],
@@ -2652,11 +3214,29 @@ class OwnerChromeHiddenSecondaryManager:
                 ref = args.get("ref") if args.get("ref") is not None else target.get("ref")
                 if args.get("ref") is not None and target.get("ref") is not None and args["ref"] != target["ref"]:
                     raise OwnerChromeSecondaryError("TARGET_INVALID", "conflicting ref values", attempted=False)
+                req_frame_id = args.get("frame_id")
+                nested_frame_id = target.get("frame_id")
+                if req_frame_id is not None and nested_frame_id is not None and req_frame_id != nested_frame_id:
+                    raise OwnerChromeSecondaryError("TARGET_INVALID", "conflicting frame_id values", attempted=False)
+                if req_frame_id is None:
+                    req_frame_id = nested_frame_id
+                req_frame_url = args.get("frame_url")
+                nested_frame_url = target.get("frame_url")
+                if req_frame_url is not None and nested_frame_url is not None and req_frame_url != nested_frame_url:
+                    raise OwnerChromeSecondaryError("TARGET_INVALID", "conflicting frame_url values", attempted=False)
+                if req_frame_url is None:
+                    req_frame_url = nested_frame_url
+                has_explicit_frame = (
+                    (isinstance(req_frame_id, str) and bool(req_frame_id.strip()))
+                    or (isinstance(req_frame_url, str) and bool(req_frame_url.strip()))
+                )
                 target_id_attr = target.get("id")
                 target_name_attr = target.get("name")
                 target_label = target.get("label")
                 accessible_name = target.get("accessible_name")
                 semantic_target = accessible_name is not None
+                target_frame: dict[str, Any] | None = None
+                used_ref_target = False
 
                 has_explicit_target = bool(
                     selector or ref is not None or target_id_attr or target_name_attr or target_label or semantic_target
@@ -2729,10 +3309,34 @@ class OwnerChromeHiddenSecondaryManager:
                 else:
                     if not isinstance(snap, str) or rec.get("snapshot") != snap or not isinstance(ref, str) or not re.fullmatch(r"[0-9]{1,3}", ref):
                         raise OwnerChromeSecondaryError("TARGET_STALE", "stale snapshot or invalid ref", attempted=False)
+                    used_ref_target = True
+                    ref_entry = (rec.get("snapshot_refs") or {}).get(ref)
+                    if isinstance(ref_entry, dict) and isinstance(ref_entry.get("frame"), dict):
+                        target_frame = ref_entry["frame"]
+                        effective_ref = str(ref_entry.get("local_ref") or ref)
+                    else:
+                        effective_ref = ref
                     locate_js = (
                         f"const s=window.__ffhsec;if(!s||s.token!=={json.dumps(snap)})return {{error:'TARGET_STALE'}};"
-                        f"const e=s.nodes[{ref}];if(!e||!e.isConnected||e.disabled)return {{error:'TARGET_STALE'}};"
+                        f"const e=s.nodes[{effective_ref}];if(!e||!e.isConnected||e.disabled)return {{error:'TARGET_STALE'}};"
                     )
+
+                if target_frame is None and has_explicit_frame:
+                    resolved_frame = self._resolve_frame(
+                        rec,
+                        frame_id=req_frame_id if isinstance(req_frame_id, str) else None,
+                        frame_url=req_frame_url if isinstance(req_frame_url, str) else None,
+                        timeout_s=min(timeout, 5.0),
+                    )
+                    if resolved_frame.get("kind") != "main":
+                        target_frame = resolved_frame
+                elif target_frame is None and semantic_target and expected_url != rec.get("url") and self._cdp.connected():
+                    url_matches = [
+                        f for f in self._discover_frames(rec, timeout_s=min(timeout, 5.0))
+                        if f.get("kind") != "main" and str(f.get("url") or "") == expected_url
+                    ]
+                    if len(url_matches) == 1:
+                        target_frame = url_matches[0]
 
                 expected_host = args.get("expected_host")
                 host_guard_js = ""
@@ -2833,31 +3437,99 @@ class OwnerChromeHiddenSecondaryManager:
                 }[operation]
                 url_before = rec["url"]
                 rec["snapshot"] = None
+                rec["snapshot_refs"] = {}
+                child_expression = "(()=>{" + locate_js + action_js + "return {acted:true,url:location.href,title:document.title,detail:detail};})()"
                 expression = "(()=>{" + host_guard_js + locate_js + action_js + "return {acted:true,url:location.href,title:document.title,detail:detail};})()"
                 # Only explicit semantic locators may wait for hydration. A returned
                 # TARGET_NOT_FOUND is produced before any input; never replay an
                 # exception, ambiguous action, failed postcondition or changed URL.
                 deadline = time.monotonic() + min(max(timeout, 0.0), 1.0)
                 resolution_attempts = 0
-                while True:
-                    resolution_attempts += 1
-                    outcome = self._eval(rec, expression, timeout_s=min(timeout, 10.0))
-                    if (not semantic_target or not isinstance(outcome, dict)
-                            or outcome.get("error") != "TARGET_NOT_FOUND"
-                            or outcome.get("attempted") is not None
-                            or resolution_attempts >= 4 or time.monotonic() >= deadline):
-                        break
-                    time.sleep(min(0.15, max(0.0, deadline - time.monotonic())))
+                if target_frame is not None:
+                    while True:
+                        resolution_attempts += 1
+                        outcome = self._eval_in_frame(rec, target_frame, child_expression, timeout_s=min(timeout, 10.0))
+                        if (not semantic_target or not isinstance(outcome, dict)
+                                or outcome.get("error") != "TARGET_NOT_FOUND"
+                                or outcome.get("attempted") is not None
+                                or resolution_attempts >= 4 or time.monotonic() >= deadline):
+                            break
+                        time.sleep(min(0.15, max(0.0, deadline - time.monotonic())))
+                else:
+                    while True:
+                        resolution_attempts += 1
+                        outcome = self._eval(rec, expression, timeout_s=min(timeout, 10.0))
+                        if (not semantic_target or not isinstance(outcome, dict)
+                                or outcome.get("error") != "TARGET_NOT_FOUND"
+                                or outcome.get("attempted") is not None
+                                or resolution_attempts >= 4 or time.monotonic() >= deadline):
+                            break
+                        time.sleep(min(0.15, max(0.0, deadline - time.monotonic())))
+
+                    # If top-level document didn't find a non-ref target (and nothing was attempted),
+                    # safely probe same-origin and cross-origin OOPIF child frames read-only first.
+                    if (isinstance(outcome, dict)
+                            and outcome.get("error") == "TARGET_NOT_FOUND"
+                            and outcome.get("attempted") is None
+                            and not has_explicit_frame
+                            and not used_ref_target
+                            and has_explicit_target
+                            and self._cdp.connected()):
+                        locate_only_expr = "(()=>{" + locate_js + "return {found:true};})()"
+                        matched_frames: list[dict[str, Any]] = []
+                        child_error: str | None = None
+                        for cf in self._discover_frames(rec, timeout_s=min(timeout, 5.0)):
+                            if cf.get("kind") == "main":
+                                continue
+                            try:
+                                probe = self._eval_in_frame(rec, cf, locate_only_expr, timeout_s=min(timeout, 5.0))
+                            except OwnerChromeSecondaryError:
+                                continue
+                            if not isinstance(probe, dict):
+                                continue
+                            if probe.get("found") is True:
+                                matched_frames.append(cf)
+                            elif probe.get("error") == "TARGET_AMBIGUOUS":
+                                child_error = "TARGET_AMBIGUOUS"
+                                break
+                            elif probe.get("error") == "TARGET_DISABLED" and child_error is None:
+                                child_error = "TARGET_DISABLED"
+                        if child_error == "TARGET_AMBIGUOUS" or len(matched_frames) > 1:
+                            raise OwnerChromeSecondaryError(
+                                "TARGET_AMBIGUOUS",
+                                "target matched in multiple frames; pass frame_id or locator from observe",
+                                attempted=False,
+                                retry_safe=False,
+                            )
+                        if len(matched_frames) == 1:
+                            target_frame = matched_frames[0]
+                            outcome = self._eval_in_frame(rec, target_frame, child_expression, timeout_s=min(timeout, 10.0))
+                        elif child_error == "TARGET_DISABLED":
+                            outcome = {"error": "TARGET_DISABLED"}
+
                 if not isinstance(outcome, dict) or outcome.get("error"):
-                    err_code = str((outcome or {}).get("error") or "ACTION_FAILED")
-                    was_attempted = bool((outcome or {}).get("attempted", False))
-                    extra_err = {k: v for k, v in (outcome or {}).items() if k not in {"error", "attempted"}}
+                    outcome_dict = outcome if isinstance(outcome, dict) else {}
+                    err_code = str(outcome_dict.get("error") or "ACTION_FAILED")
+                    was_attempted = bool(outcome_dict.get("attempted", False))
+                    extra_err = {k: v for k, v in outcome_dict.items() if k not in {"error", "attempted"}}
                     raise OwnerChromeSecondaryError(err_code, attempted=was_attempted, retry_safe=False, **extra_err)
-                rec["url"] = str(outcome.get("url") or rec["url"])
-                rec["title"] = str(outcome.get("title") or rec["title"])
+
+                acted_frame_url: str | None = None
+                if target_frame is not None:
+                    acted_frame_url = str(outcome.get("url") or target_frame.get("url") or "")
+                    try:
+                        fresh_top = self._eval(rec, "({url:location.href,title:document.title})", timeout_s=2.0)
+                        if isinstance(fresh_top, dict) and fresh_top.get("url"):
+                            rec["url"] = str(fresh_top["url"])
+                            rec["title"] = str(fresh_top.get("title") or rec["title"])
+                    except OwnerChromeSecondaryError:
+                        pass
+                else:
+                    rec["url"] = str(outcome.get("url") or rec["url"])
+                    rec["title"] = str(outcome.get("title") or rec["title"])
                 verified = True
                 if condition is not None:
-                    verified = self._check_postcondition(rec, condition, timeout_s=min(timeout, 8.0))
+                    verified = self._check_postcondition(rec, condition, timeout_s=min(timeout, 8.0), frame=target_frame)
                     if not verified:
                         raise OwnerChromeSecondaryError("POSTCONDITION_FAILED", "postcondition not met", attempted=True, retry_safe=False)
                     try:
@@ -2867,7 +3539,7 @@ class OwnerChromeHiddenSecondaryManager:
                             rec["title"] = str(fresh.get("title") or rec["title"])
                     except OwnerChromeSecondaryError:
                         pass
-                return {
+                act_out: dict[str, Any] = {
                     "ok": True,
                     "acted": True,
                     "verified": verified,
@@ -2885,6 +3557,11 @@ class OwnerChromeHiddenSecondaryManager:
                     "physical_input_used": False,
                     "route": ROUTE_NAME,
                 }
+                if target_frame is not None:
+                    act_out["frame_id"] = target_frame["frame_id"]
+                    act_out["frame_url"] = acted_frame_url or str(target_frame.get("url") or "")
+                    act_out["cross_origin"] = bool(target_frame.get("cross_origin"))
+                return act_out
 
             if op == "evaluate":
                 self._check_expected_host(rec, args.get("expected_host"))
@@ -2894,6 +3571,30 @@ class OwnerChromeHiddenSecondaryManager:
                 t_s = float(args.get("timeout_s", 10.0))
                 if not 0 < t_s <= 15.0:
                     raise OwnerChromeSecondaryError("TIMEOUT_INVALID", "timeout_s must be in (0, 15]", attempted=False)
+                req_frame_id = args.get("frame_id")
+                req_frame_url = args.get("frame_url")
+                has_explicit_frame = (
+                    (isinstance(req_frame_id, str) and bool(req_frame_id.strip()))
+                    or (isinstance(req_frame_url, str) and bool(req_frame_url.strip()))
+                )
+                if has_explicit_frame:
+                    chosen_frame = self._resolve_frame(
+                        rec,
+                        frame_id=req_frame_id if isinstance(req_frame_id, str) else None,
+                        frame_url=req_frame_url if isinstance(req_frame_url, str) else None,
+                        timeout_s=min(t_s, 5.0),
+                    )
+                    val = self._eval_in_frame(rec, chosen_frame, expr, timeout_s=t_s)
+                    out_eval: dict[str, Any] = {
+                        "tab_id": rec["tab_id"],
+                        "target_id": rec["target_id"],
+                        "value": val,
+                    }
+                    if chosen_frame.get("kind") != "main":
+                        out_eval["frame_id"] = chosen_frame["frame_id"]
+                        out_eval["frame_url"] = str(chosen_frame.get("url") or "")
+                        out_eval["cross_origin"] = bool(chosen_frame.get("cross_origin"))
+                    return out_eval
                 val = self._eval(rec, expr, timeout_s=t_s)
                 return {"tab_id": rec["tab_id"], "target_id": rec["target_id"], "value": val}
 
