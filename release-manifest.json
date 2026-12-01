@@ -595,7 +595,7 @@
     "tests/test_hub_automatic_gateway_permission.py": "4295c7e6870e09473f8e6c01639ce9ef8c265f000bc105276b030feb17f6de60",
     "tests/test_hub_client_principal.py": "250c408efb4f766f4ee6ed3e4245151e37403b57fdc2c06c4516a22adcd97901",
     "tests/test_hub_clients_io.py": "045f09be6f760cc0a5b321828b812c7c000e1837f99360bc9e40ca56b46c0739",
-    "tests/test_hub_gateway_dlp_and_hardening.py": "2a158df23f1d973101679a7c2ceeb91cafb26a3321ac4fbdf3dadcda25149aa0",
+    "tests/test_hub_gateway_dlp_and_hardening.py": "18456b51372e723974339760b7e6ee1f3cd275a5822249544bef66fff611ed40",
     "tests/test_hub_rpc.py": "38d66e767b24b2ae54a888e541008796e201ee8945a50861cbe6bb0b92d36109",
     "tests/test_hub_runtime.py": "aa22428e84ceb0def1dc27759e2cd1056dc1ccae3a423a6d90ffc92febd3ce54",
     "tests/test_installed_package_contract.py": "036b4df6c1d8278271f965e04f2cc4602e28c8ba7c030b1f8102e6ce2106cca6",

@@ -187,7 +187,7 @@ class TestTrackAAndTrackBHardening(unittest.TestCase):
                 "results['hub_dedupe_journal_state'] = (rs.get('result') or {}).get('state')\n"
                 "print(json.dumps(results))\n"
             )
-            env = {**os.environ, "FF_BRIDGE_ROOT": str(root), "OPENAI_API_KEY": "sk-test-must-be-stripped-12345"}
+            env = {**os.environ, "FF_BRIDGE_ROOT": str(root), "OPENAI_API_KEY": "dummy-openai-key-must-be-stripped"}
             proc = subprocess.run(
                 [sys.executable, "-c", script],
                 capture_output=True, text=True, encoding="utf-8", timeout=30, env=env,
