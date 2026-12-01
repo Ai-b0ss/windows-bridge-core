@@ -39,7 +39,37 @@ _JOURNAL_NON_SECRET_SUFFIXES = ("_required", "_enabled", "_disabled", "_count", 
 _JOURNAL_BOOL_LITERALS = frozenset({"true", "false", "null", "none"})
 
 
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _sanitize_surrogates_text(text: str) -> str:
+    """Replace unpaired UTF-16 surrogates (\\uD800-\\uDFFF) with U+FFFD so SQLite/UTF-8 never raise UnicodeEncodeError."""
+    if text.isascii():
+        return text
+    return _SURROGATE_RE.sub("\ufffd", text)
+
+
+def _sanitize_surrogates_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _sanitize_surrogates_text(value)
+    if isinstance(value, dict):
+        return {
+            (_sanitize_surrogates_text(key) if isinstance(key, str) else key): _sanitize_surrogates_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_surrogates_value(item) for item in value]
+    return value
+
+
+def _safe_json_dumps(value: Any, *, sort_keys: bool = False) -> str:
+    return _sanitize_surrogates_text(
+        json.dumps(_sanitize_surrogates_value(value), ensure_ascii=False, sort_keys=sort_keys, default=str)
+    )
+
+
 def _scrub_journal_text(text: str) -> str:
+    text = _sanitize_surrogates_text(text)
     out = _JOURNAL_SECRET_TEXT_PATTERNS[0].sub(lambda m: m.group(1) + "<redacted>", text)
 
     def _sub(match: re.Match[str]) -> str:
@@ -57,13 +87,13 @@ def _scrub_journal_value(value: Any, *, max_str: int | None = None) -> Any:
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for key, item in value.items():
-            key_str = str(key)
+            key_str = _sanitize_surrogates_text(str(key))
             if key_str.lower() in _JOURNAL_PRIVATE_KEYS and not isinstance(item, (bool, int, float)):
                 out[key_str] = "<redacted>"
             else:
                 out[key_str] = _scrub_journal_value(item, max_str=max_str)
         return out
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [_scrub_journal_value(item, max_str=max_str) for item in value]
     if isinstance(value, str):
         cleaned = _scrub_journal_text(value)
@@ -75,13 +105,13 @@ def _scrub_journal_value(value: Any, *, max_str: int | None = None) -> Any:
 
 def _encode_journal_response(payload: dict[str, Any]) -> str:
     scrubbed = _scrub_journal_value(payload)
-    encoded = json.dumps(scrubbed, ensure_ascii=False, default=str)
-    if len(encoded.encode("utf-8", errors="replace")) > MAX_JOURNAL_RESPONSE_BYTES:
+    encoded = _safe_json_dumps(scrubbed)
+    if len(encoded.encode("utf-8")) > MAX_JOURNAL_RESPONSE_BYTES:
         bounded = _scrub_journal_value(payload, max_str=8192)
         if isinstance(bounded, dict):
             bounded["journal_response_truncated"] = True
-        encoded = json.dumps(bounded, ensure_ascii=False, default=str)
-        if len(encoded.encode("utf-8", errors="replace")) > MAX_JOURNAL_RESPONSE_BYTES:
+        encoded = _safe_json_dumps(bounded)
+        if len(encoded.encode("utf-8")) > MAX_JOURNAL_RESPONSE_BYTES:
             encoded = json.dumps(
                 {"journal_response_truncated": True, "summary_only": True},
                 ensure_ascii=False,
@@ -128,11 +158,15 @@ class HubError(RuntimeError):
 
 
 def _hash(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return hashlib.sha256(_sanitize_surrogates_text(value).encode("utf-8")).hexdigest()
 
 
 def _ident(value: Any, field: str) -> str:
-    if not isinstance(value, str) or not 1 <= len(value) <= 128 or any(ord(ch) < 32 for ch in value):
+    if (
+        not isinstance(value, str)
+        or not 1 <= len(value) <= 128
+        or any(ord(ch) < 32 or 0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+    ):
         raise HubError("IDENTITY_INVALID", f"{field} must be a short printable string", field=field)
     return value
 
@@ -169,10 +203,14 @@ class HubStore:
     # ---- audit ---------------------------------------------------------------------------
     def audit(self, event: str, *, agent_id: str | None = None, task_id: str | None = None,
               session_id: str | None = None, **detail: Any) -> None:
+        safe_agent = _sanitize_surrogates_text(agent_id) if isinstance(agent_id, str) else agent_id
+        safe_task = _sanitize_surrogates_text(task_id) if isinstance(task_id, str) else task_id
+        safe_sid = _sanitize_surrogates_text(session_id) if isinstance(session_id, str) else session_id
+        safe_event = _sanitize_surrogates_text(str(event))
         with self._lock:
             self._db.execute("INSERT INTO audit(at,agent_id,task_id,session_id,event,detail) VALUES(?,?,?,?,?,?)",
-                             (self.clock(), agent_id, task_id, session_id, event,
-                              json.dumps(detail, ensure_ascii=False, sort_keys=True, default=str)[:8000]))
+                             (self.clock(), safe_agent, safe_task, safe_sid, safe_event,
+                              _safe_json_dumps(detail, sort_keys=True)[:8000]))
 
     def read_audit(self, *, agent_id: str | None = None, task_id: str | None = None, limit: int = 100) -> list[dict]:
         if type(limit) is not int:
@@ -183,7 +221,11 @@ class HubStore:
             raise HubError("ARGS_INVALID", field="task_id")
         limit = max(1, min(limit, 1000))
         query, params = "SELECT * FROM audit", []
-        clauses = [(name, value) for name, value in (("agent_id", agent_id), ("task_id", task_id)) if value]
+        clauses = [
+            (name, _sanitize_surrogates_text(value))
+            for name, value in (("agent_id", agent_id), ("task_id", task_id))
+            if value
+        ]
         if clauses:
             query += " WHERE " + " AND ".join(f"{name}=?" for name, _ in clauses)
             params = [value for _, value in clauses]
@@ -254,7 +296,9 @@ class HubStore:
                 self._db.execute(
                     "INSERT INTO sessions(session_id,agent_id,task_id,secret_hash,resume_hash,state,created_at,last_seen_at,note,entry_grant_id)"
                     " VALUES(?,?,?,?,?,'active',?,?,?,?)",
-                    (session_id, agent_id, task_id, _hash(secret), _hash(resume), now, now, (note or "")[:500], entry_grant_id))
+                    (session_id, agent_id, task_id, _hash(secret), _hash(resume), now, now,
+                     _sanitize_surrogates_text(note or "")[:500],
+                     _sanitize_surrogates_text(entry_grant_id) if isinstance(entry_grant_id, str) else entry_grant_id))
                 adopted = 0
                 for row in previous:
                     if adopt_previous:
@@ -283,6 +327,8 @@ class HubStore:
     def authenticate(self, session_id: Any, secret: Any, *, allow_closed: bool = False, touch: bool = True) -> dict:
         if not isinstance(session_id, str) or not isinstance(secret, str):
             raise HubError("SESSION_REQUIRED", "open a session first (session_open)")
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in session_id):
+            raise HubError("SESSION_INVALID", "unknown session or wrong session secret")
         with self._lock:
             row = self._session_row(session_id)
             if row is None or not secrets.compare_digest(row["secret_hash"], _hash(secret)):
@@ -386,7 +432,8 @@ class HubStore:
                 "state": row["state"], "created_at": row["created_at"], "meta": json.loads(row["meta"])}
 
     def _holders(self, kind: str, key: str) -> list[sqlite3.Row]:
-        return self._db.execute("SELECT * FROM resources WHERE kind=? AND key=? AND state='held'", (kind, key)).fetchall()
+        return self._db.execute("SELECT * FROM resources WHERE kind=? AND key=? AND state='held'",
+                                (kind, _sanitize_surrogates_text(key))).fetchall()
 
     def claim(self, session: dict, kind: str, key: str, *, mode: str = "exclusive",
               meta: dict | None = None, wait_seconds: float = 0.0,
@@ -397,6 +444,7 @@ class HubStore:
             raise HubError("RESOURCE_MODE_INVALID")
         if not isinstance(key, str) or not 1 <= len(key) <= 1024:
             raise HubError("RESOURCE_KEY_INVALID")
+        key = _sanitize_surrogates_text(key)
         if type(wait_seconds) not in (int, float) or not 0 <= wait_seconds <= 60:
             raise HubError("RESOURCE_WAIT_INVALID", allowed="0..60 seconds")
         deadline = time.monotonic() + wait_seconds
@@ -419,7 +467,7 @@ class HubStore:
                             blockers.append(row)
                     if not blockers:
                         if own_row is not None:
-                            updated_meta = json.dumps(meta, ensure_ascii=False, default=str) if meta is not None else own_row["meta"]
+                            updated_meta = _safe_json_dumps(meta) if meta is not None else own_row["meta"]
                             self._db.execute("UPDATE resources SET mode=?, meta=? WHERE resource_id=?",
                                              (mode, updated_meta, own_row["resource_id"]))
                             self._db.execute("COMMIT")
@@ -430,7 +478,7 @@ class HubStore:
                             "INSERT INTO resources(resource_id,kind,key,mode,session_id,agent_id,task_id,state,created_at,meta)"
                             " VALUES(?,?,?,?,?,?,?,'held',?,?)",
                             (resource_id, kind, key, mode, session["session_id"], session["agent_id"],
-                             session["task_id"], self.clock(), json.dumps(meta or {}, ensure_ascii=False, default=str)))
+                             session["task_id"], self.clock(), _safe_json_dumps(meta or {})))
                         self._db.execute("COMMIT")
                         row = self._db.execute("SELECT * FROM resources WHERE resource_id=?", (resource_id,)).fetchone()
                         return {**self._resource(row), "already_held": False}
@@ -530,7 +578,7 @@ class HubStore:
     def update_resource_meta(self, resource_id: str, meta: dict) -> None:
         with self._lock:
             self._db.execute("UPDATE resources SET meta=? WHERE resource_id=?",
-                             (json.dumps(meta, ensure_ascii=False, default=str), resource_id))
+                             (_safe_json_dumps(meta), resource_id))
 
     # ---- request journal -----------------------------------------------------------------
     def journal_execute(self, session: dict, request_key: Any, op: str, payload: Any, run: Callable[[], dict]) -> dict:
@@ -543,10 +591,15 @@ class HubStore:
         if request_key is None:
             raise HubError("REQUEST_KEY_REQUIRED", "effectful requests require a stable request_key; keep it for request_status",
                            execution_started=False, retry_safe=False)
-        if not isinstance(request_key, str) or not 8 <= len(request_key) <= 200:
+        if (
+            not isinstance(request_key, str)
+            or not 8 <= len(request_key) <= 200
+            or any(0xD800 <= ord(ch) <= 0xDFFF for ch in request_key)
+        ):
             raise HubError("REQUEST_KEY_INVALID", "request_key is a stable string of 8..200 characters")
+        safe_op = _sanitize_surrogates_text(str(op))
         key = f"{session['agent_id']}\x1f{session['task_id']}\x1f{request_key}"
-        digest = _hash(json.dumps([op, payload], sort_keys=True, ensure_ascii=False, default=str))
+        digest = _hash(_safe_json_dumps([safe_op, payload], sort_keys=True))
         with self._lock:
             row = self._db.execute("SELECT * FROM journal WHERE request_key=?", (key,)).fetchone()
             if row is not None:
@@ -573,7 +626,7 @@ class HubStore:
                         return {**stored, "deduplicated": True}
             self._db.execute(
                 "INSERT INTO journal(request_key,agent_id,task_id,op,digest,state,boot_id,started_at) VALUES(?,?,?,?,?,'started',?,?)",
-                (key, session["agent_id"], session["task_id"], op, digest, self.boot_id, self.clock()))
+                (key, session["agent_id"], session["task_id"], safe_op, digest, self.boot_id, self.clock()))
             self._running.add(key)
         try:
             result = run()
@@ -597,14 +650,15 @@ class HubStore:
             self._db.execute("UPDATE journal SET state='completed', finished_at=?, response=? WHERE request_key=?",
                              (self.clock(), _encode_journal_response(result), key))
             self._running.discard(key)
-        return {**result, "deduplicated": False}
+        return {**_sanitize_surrogates_value(result), "deduplicated": False}
 
     def journal_status(self, session: dict, request_key: str) -> dict:
-        key = f"{session['agent_id']}\x1f{session['task_id']}\x1f{request_key}"
+        safe_rk = _sanitize_surrogates_text(str(request_key))
+        key = f"{session['agent_id']}\x1f{session['task_id']}\x1f{safe_rk}"
         with self._lock:
             row = self._db.execute("SELECT * FROM journal WHERE request_key=?", (key,)).fetchone()
             if row is None:
-                return {"request_key": request_key, "state": "not_found", "execution_started": False}
+                return {"request_key": safe_rk, "state": "not_found", "execution_started": False}
             state = row["state"]
             if state == "started" and not (key in self._running and row["boot_id"] == self.boot_id):
                 state = "unknown"
@@ -615,27 +669,30 @@ class HubStore:
             and isinstance(response.get("details"), dict)
             and response["details"].get("execution_started") is False
         )
-        return {"request_key": request_key, "state": state, "op": row["op"], "started_at": row["started_at"],
+        return {"request_key": safe_rk, "state": state, "op": row["op"], "started_at": row["started_at"],
                 "finished_at": row["finished_at"], "execution_started": execution_started, "automatic_replay": False,
                 "response": response}
 
     # ---- permission requests -------------------------------------------------------------
     def record_permission_request(self, session: dict, risk_class: str, target: dict, reason: str) -> dict:
-        signature = _hash(json.dumps([session["agent_id"], session["task_id"], risk_class, target],
-                                     sort_keys=True, default=str))[:24]
+        safe_risk = _sanitize_surrogates_text(str(risk_class))
+        safe_reason = _sanitize_surrogates_text(str(reason))[:500]
+        target_json = _safe_json_dumps(target)
+        signature = _hash(_safe_json_dumps([session["agent_id"], session["task_id"], safe_risk, target],
+                                           sort_keys=True))[:24]
         with self._lock:
             row = self._db.execute("SELECT * FROM permission_requests WHERE request_id=?", (signature,)).fetchone()
             if row is None:
                 self._db.execute("INSERT INTO permission_requests VALUES(?,?,?,?,?,?,?,'pending')",
-                                 (signature, self.clock(), session["agent_id"], session["task_id"], risk_class,
-                                  json.dumps(target, ensure_ascii=False, default=str), reason[:500]))
+                                 (signature, self.clock(), session["agent_id"], session["task_id"], safe_risk,
+                                  target_json, safe_reason))
                 return {"request_id": signature, "state": "pending", "repeated": False}
             if row["state"] != "pending":
                 # A previously resolved request must become pending again if the
                 # grant later expired or was revoked and the agent asks anew.
                 self._db.execute(
                     "UPDATE permission_requests SET at=?, task_id=?, reason=?, state='pending' WHERE request_id=?",
-                    (self.clock(), session["task_id"], reason[:500], signature))
+                    (self.clock(), session["task_id"], safe_reason, signature))
                 return {"request_id": signature, "state": "pending", "repeated": False}
         return {"request_id": signature, "state": "pending", "repeated": True}
 

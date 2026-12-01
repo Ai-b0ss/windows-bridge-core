@@ -62,7 +62,7 @@ from ff_browser_routes import (
 )
 from ff_hub_permissions import RISK_CLASSES, PermissionError_, Policy, _clean_host_pattern
 from ff_hub_secrets import SecretError, Vault
-from ff_hub_store import HubError, HubStore, ORPHAN_TTL_SECONDS, RESOURCE_KINDS, SESSION_TTL_SECONDS
+from ff_hub_store import HubError, HubStore, ORPHAN_TTL_SECONDS, RESOURCE_KINDS, SESSION_TTL_SECONDS, _sanitize_surrogates_text
 from ff_win_process_identity import process_creation_token, process_identity_matches
 
 HUB_VERSION = 1
@@ -2028,23 +2028,52 @@ class Hub:
                     )
         # Reconcile orphaned owner_chrome_hidden_target resources whose sessions are no longer active
         try:
-            active_sids = {s["session_id"] for s in self.store.sessions()}
+            active_sessions = self.store.sessions()
+            active_sids = {s["session_id"] for s in active_sessions}
+            active_owners = {self._owner(s) for s in active_sessions}
             stale_ids = []
-            now_ts = time.time()
+            now_ts = float(self.store.clock())
+            sec_close = getattr(self.owner_chrome_secondary, "close_target", None)
+            sec_running = getattr(self.owner_chrome_secondary, "running", lambda: False)
             for item in self.store.resources(kind="owner_chrome_hidden_target"):
                 if item.get("session_id") in active_sids:
                     continue
                 age_s = now_ts - float(item.get("created_at") or 0.0)
                 if age_s < 60.0:
                     continue
-                try:
+                owner = f"{item['agent_id']}\x1f{item['task_id']}"
+                with self._owner_gate(owner):
+                    # Re-check under per-owner gate in case a concurrent session_resume adopted this resource.
+                    current_active_sids = {s["session_id"] for s in self.store.sessions()}
+                    if item.get("session_id") in current_active_sids:
+                        continue
+                    held_now = [
+                        r for r in self.store.resources(kind="owner_chrome_hidden_target")
+                        if r.get("resource_id") == item["resource_id"]
+                    ]
+                    if not held_now or held_now[0].get("session_id") in current_active_sids:
+                        continue
                     tid = (item.get("meta") or {}).get("target_id")
-                    sec_close = getattr(self.owner_chrome_secondary, "close_target", None)
-                    if tid and callable(sec_close):
-                        sec_close(tid)
-                except Exception:
-                    pass
-                stale_ids.append(item["resource_id"])
+                    tab_id = item.get("key")
+                    close_ok = False
+                    if callable(sec_close):
+                        try:
+                            try:
+                                res = sec_close(tid or tab_id, tab_id=tab_id)
+                            except TypeError:
+                                res = sec_close(tid or tab_id)
+                            if isinstance(res, dict):
+                                close_ok = bool(res.get("target_closed_in_browser") or res.get("closed"))
+                            elif res is None:
+                                close_ok = True
+                            else:
+                                close_ok = bool(res)
+                        except Exception:
+                            close_ok = False
+                    elif not sec_running():
+                        close_ok = True
+                    if close_ok:
+                        stale_ids.append(item["resource_id"])
             if stale_ids:
                 released = self.store.release_resources_by_ids(stale_ids)
                 for r_item in released:
@@ -2056,6 +2085,23 @@ class Hub:
                         resource_id=r_item["resource_id"],
                     )
                 report["orphaned_hidden_targets_released"] = len(released)
+            sec_reconcile = getattr(self.owner_chrome_secondary, "reconcile_orphaned_targets", None)
+            if callable(sec_reconcile):
+                current_active_owners = {self._owner(s) for s in self.store.sessions()}
+                held_owners = {
+                    f"{r['agent_id']}\x1f{r['task_id']}"
+                    for r in self.store.resources(kind="owner_chrome_hidden_target")
+                }
+                mem_rep = sec_reconcile(current_active_owners | held_owners, min_age_s=60.0)
+                cleaned_mem = int(mem_rep.get("closed") or 0) + int(mem_rep.get("evicted_absent") or 0)
+                if cleaned_mem > 0:
+                    self.store.audit(
+                        "owner_chrome_hidden_target_memory_reconciled",
+                        closed=int(mem_rep.get("closed") or 0),
+                        evicted_absent=int(mem_rep.get("evicted_absent") or 0),
+                        retained=int(mem_rep.get("retained") or 0),
+                    )
+                    report["orphaned_hidden_targets_memory_reconciled"] = cleaned_mem
         except Exception as exc:
             self.store.audit("orphan_reconcile_error", error=type(exc).__name__)
         return report
@@ -2758,7 +2804,7 @@ def make_handler(hub: Hub, key: str) -> type:
             return
 
         def _reply(self, status: int, body: dict) -> None:
-            data = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8", errors="replace")
+            data = _sanitize_surrogates_text(json.dumps(body, ensure_ascii=False, default=str)).encode("utf-8")
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -2969,7 +3015,7 @@ def _make_standby_handler(
             return
 
         def _reply(self, status: int, body: dict) -> None:
-            data = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8", errors="replace")
+            data = _sanitize_surrogates_text(json.dumps(body, ensure_ascii=False, default=str)).encode("utf-8")
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
