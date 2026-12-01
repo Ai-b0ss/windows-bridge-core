@@ -122,7 +122,7 @@ class FullPermissionTests(unittest.TestCase):
         self.assertEqual(self.hub.policy.describe()["grants"],[])
         for session in (a,b):
             self.assertEqual(AUTO_GATEWAY_RISK_CLASSES, frozenset({
-                "owner_chrome_hidden_secondary", "browser_script", "read_diagnose", "own_resources",
+                "owner_chrome_hidden_secondary", "read_diagnose", "own_resources",
             }))
             for risk in RISK_CLASSES:
                 result=self.decision(session,risk)
@@ -137,13 +137,94 @@ class FullPermissionTests(unittest.TestCase):
                     unsigned=self.decision(session,risk,signed=False)
                     self.assertEqual(result["decision"],unsigned["decision"],(risk,result,unsigned))
             self.assertEqual(self.decision(session,"owner_chrome_hidden_secondary",host="new.example")["decision"],"allow")
-            self.assertEqual(self.decision(session,"browser_script",host="any.example")["decision"],"allow")
+            self.assertEqual(self.decision(session,"browser_script",host="accounts.google.com")["decision"],"needs_owner")
+            self.assertEqual(self.decision(session,"browser_script",host="evil.example")["decision"],"needs_owner")
+
+    def test_browser_script_requires_host_scoped_grant_for_verified_gateway(self):
+        session=self.open("chat-script-check",True)
+        # Without any standing grant, browser_script is refused everywhere (including sensitive hosts)
+        for host in ("accounts.google.com","mail.google.com","gemini.google.com","127.0.0.1","evil.example"):
+            dec=self.decision(session,"browser_script",host=host,signed=True)
+            self.assertEqual(dec["decision"],"needs_owner",(host,dec))
+            self.assertNotEqual(dec.get("reason"),"TRUSTED_WINDOWS_BRIDGE_GATEWAY")
+
+        # Add a host-scoped standing grant for bridge-chatgpt-connector
+        grant=self.hub.policy.add_grant(
+            ["browser_script"],
+            agents=[PRINCIPAL],
+            hosts=["gemini.google.com","127.0.0.1","*.instabox.tech"],
+            note="host-scoped browser_script test grant",
+        )
+        for allowed_host in ("gemini.google.com","127.0.0.1","demo.instabox.tech"):
+            dec=self.decision(session,"browser_script",host=allowed_host,signed=True)
+            self.assertEqual(dec["decision"],"allow",(allowed_host,dec))
+            self.assertEqual(dec["reason"],"STANDING_GRANT")
+            self.assertEqual(dec["grant_id"],grant["grant_id"])
+            # Unsigned caller cannot inherit the bridge-chatgpt-connector host grant
+            unsigned=self.decision(session,"browser_script",host=allowed_host,signed=False)
+            self.assertEqual(unsigned["decision"],"needs_owner",(allowed_host,unsigned))
+
+        for denied_host in ("accounts.google.com","myaccount.google.com","mail.google.com","evil.example",""):
+            dec=self.decision(session,"browser_script",host=denied_host,signed=True)
+            self.assertEqual(dec["decision"],"needs_owner",(denied_host,dec))
+            self.assertEqual(dec["reason"],"HOST_NOT_GRANTED")
+
+        # Verify actual owner_chrome_hidden evaluate enforces the host-scoped grant end-to-end
+        class FakeOwnerChrome:
+            profile_dir_name = "Default"
+            def __init__(self):
+                self.eval_calls = []
+            def call(self, op, args, timeout=30):
+                if op == "open":
+                    return {
+                        "tab_id": "hsec-" + str(len(self.eval_calls) + 1) + "-" + args["url"][8:12],
+                        "target_id": "t-" + args["url"][8:12],
+                        "url": args["url"], "hidden": True, "windowless": True, "profile_dir_name": "Default",
+                    }
+                if op == "evaluate":
+                    self.eval_calls.append(dict(args))
+                    return {"tab_id": args["tab_id"], "value": "ok"}
+                if op == "close":
+                    return {"closed": True, "target_closed_in_browser": True}
+                return {"ok": True}
+            def status(self):
+                return {"connected": True, "profile_dir_name": "Default"}
+            def shutdown(self, **_kw):
+                pass
+
+        fake = FakeOwnerChrome()
+        self.hub.owner_chrome_secondary = fake
+        auth = {"session_id": session["session_id"], "session_secret": session["session_secret"]}
+        ok_tab = self.call({
+            **auth, "op": "owner_chrome_hidden", "request_key": "open-gemini-001",
+            "args": {"command": "open", "url": "https://gemini.google.com/app"},
+        }, signed=True)
+        ev_ok = self.call({
+            **auth, "op": "owner_chrome_hidden", "request_key": "eval-gemini-001",
+            "args": {"command": "evaluate", "tab_id": ok_tab["tab_id"], "expression": "1+1"},
+        }, signed=True)
+        self.assertEqual(ev_ok["value"], "ok")
+        self.assertEqual(fake.eval_calls[-1].get("expected_host"), "gemini.google.com")
+
+        blocked_tab = self.call({
+            **auth, "op": "owner_chrome_hidden", "request_key": "open-accounts-001",
+            "args": {"command": "open", "url": "https://accounts.google.com/signin"},
+        }, signed=True)
+        with self.assertRaises(HubError) as blocked_err:
+            self.call({
+                **auth, "op": "owner_chrome_hidden", "request_key": "eval-accounts-001",
+                "args": {"command": "evaluate", "tab_id": blocked_tab["tab_id"], "expression": "document.title"},
+            }, signed=True)
+        self.assertEqual(blocked_err.exception.code, "PERMISSION_REQUIRED")
+        self.assertEqual(blocked_err.exception.details.get("risk_class"), "browser_script")
+        self.assertEqual(blocked_err.exception.details.get("reason"), "HOST_NOT_GRANTED")
+        self.assertEqual(len(fake.eval_calls), 1)
 
     def test_sensitive_effects_never_inherit_gateway_permission(self):
         session=self.open("chat-auto-sensitive",True)
         for risk in ("financial", "external_send", "system_settings", "delete_user_data",
                      "secret_use", "project_write", "terminal_execute", "foreground_input",
-                     "app_launch"):
+                     "app_launch", "browser_script"):
             with self.subTest(risk=risk):
                 self.assertEqual(self.decision(session,risk)["decision"],"needs_owner")
         baseline=self.decision(session,"browser_own_tabs",signed=False)

@@ -68,9 +68,12 @@ from ff_win_process_identity import process_creation_token, process_identity_mat
 HUB_VERSION = 1
 # A gateway HMAC proves the local bridge, NOT the originating ChatGPT account.
 # Limit implicit trust to the requested invisible owner-Chrome workflow.
+# browser_script (arbitrary JS evaluate) is deliberately excluded and requires
+# an explicit host-scoped standing grant in policy.json.
 AUTO_GATEWAY_RISK_CLASSES = frozenset({
-    "owner_chrome_hidden_secondary", "browser_script", "read_diagnose", "own_resources",
+    "owner_chrome_hidden_secondary", "read_diagnose", "own_resources",
 })
+GATEWAY_SCOPED_RISK_CLASSES = frozenset({"browser_script"})
 DEFAULT_PORT = 39090
 PACKAGE = Path(__file__).resolve().parent
 MAX_HIDDEN_SESSIONS = 6
@@ -608,7 +611,7 @@ class Hub:
 
         Caller-controlled agent_id is never a proof of origin.
         """
-        if (risk_class in AUTO_GATEWAY_RISK_CLASSES
+        if (risk_class in (AUTO_GATEWAY_RISK_CLASSES | GATEWAY_SCOPED_RISK_CLASSES)
                 and session.get("_verified_gateway_principal") == BRIDGE_PRINCIPAL):
             return BRIDGE_PRINCIPAL
         return "" if session["agent_id"] == BRIDGE_PRINCIPAL else session["agent_id"]
@@ -616,7 +619,8 @@ class Hub:
     def _policy_decide(self, subject: str, risk_class: str, target: dict | None = None) -> dict:
         """Allow only the scoped hidden-Chrome workflow for a signed local gateway.
 
-        Other Hub risk classes still require existing local owner grants.
+        browser_script and other Hub risk classes require existing local owner grants
+        (supporting host-scoped grants for bridge-chatgpt-connector).
         Proof authenticates the gateway, not a specific remote ChatGPT chat.
         """
         if subject == BRIDGE_PRINCIPAL and risk_class in AUTO_GATEWAY_RISK_CLASSES:
@@ -624,12 +628,26 @@ class Hub:
                     "reason": "TRUSTED_WINDOWS_BRIDGE_GATEWAY", "grant_id": None}
         return self.policy.decide(subject, risk_class, target)
 
+    def _decide_for_session(self, session: dict, risk_class: str, target: dict | None = None) -> dict:
+        target_payload = target or {}
+        subject = self._policy_subject(session, risk_class)
+        decision = self._policy_decide(subject, risk_class, target_payload)
+        if (
+            decision["decision"] != "allow"
+            and subject == BRIDGE_PRINCIPAL
+            and risk_class in GATEWAY_SCOPED_RISK_CLASSES
+            and session["agent_id"] != BRIDGE_PRINCIPAL
+        ):
+            agent_decision = self.policy.decide(session["agent_id"], risk_class, target_payload)
+            if agent_decision["decision"] == "allow":
+                return agent_decision
+        return decision
+
     def _permit(self, session: dict, risk_class: str, target: dict | None = None, *, action: str = "") -> dict:
         target_payload = target or {}
         # Session ownership stays isolated per agent_id/task_id; implicit
         # permission is limited to hidden-Chrome work and supporting diagnostics.
-        subject = self._policy_subject(session, risk_class)
-        decision = self._policy_decide(subject, risk_class, target_payload)
+        decision = self._decide_for_session(session, risk_class, target_payload)
         self.store.audit("permission", agent_id=session["agent_id"], task_id=session["task_id"],
                          session_id=session["session_id"], risk_class=risk_class, action=action,
                          target=target_payload, decision=decision["decision"], reason=decision["reason"],
@@ -2128,7 +2146,8 @@ class Hub:
                 "principal_separate_from_agent_task": True,
                 "permission_mode": "automatic_hidden_chrome_for_verified_bridge_gateway",
                 "automatic_risk_classes": sorted(AUTO_GATEWAY_RISK_CLASSES),
-                "browser_scopes_only": ["owner_chrome_hidden_secondary", "browser_script"],
+                "host_scoped_grant_risk_classes": sorted(GATEWAY_SCOPED_RISK_CLASSES),
+                "browser_scopes_only": ["owner_chrome_hidden_secondary"],
                 "per_chat_agent_id_still_required": True,
                 "owner_local_provisioning_required": False,
                 "automatic_local_key_provisioning": True,
@@ -2636,8 +2655,11 @@ class Hub:
             return journaled(artifact) if args.get("command") == "put" else artifact()
         if op == "permission_check":
             risk_class = str(args.get("risk_class") or "")
-            result = self._policy_decide(self._policy_subject(session, risk_class), risk_class,
-                                        args.get("target") if isinstance(args.get("target"), dict) else None)
+            result = self._decide_for_session(
+                session,
+                risk_class,
+                args.get("target") if isinstance(args.get("target"), dict) else None,
+            )
             if gateway_principal:
                 result["verified_client_principal"] = gateway_principal
             return result
