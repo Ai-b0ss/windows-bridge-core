@@ -79,7 +79,7 @@ def install(core, *, shell_policy="restricted", authority=None, chat_permission=
         return result
     if shell_policy == "user":
         from cua_task_authority import guard_effect
-        for name in ("run_code", "delete_path", "kill_process"):
+        for name in ("run_code", "delete_path", "kill_process", "set_config_value", "set_config_values"):
             if name in core.OPS:
                 core.OPS[name] = guard_effect(core, authority, name, core.OPS[name], chat_permission=chat_permission)
         if "force_terminate" in core.OPS:

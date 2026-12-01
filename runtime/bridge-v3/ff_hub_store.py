@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import secrets
 import sqlite3
 import threading
@@ -19,8 +20,73 @@ from typing import Any, Callable
 
 SESSION_TTL_SECONDS = 180.0
 ORPHAN_TTL_SECONDS = 1800.0
-JOURNAL_KEEP_SECONDS = 14 * 86400.0
+JOURNAL_KEEP_SECONDS = 3 * 86400.0
+JOURNAL_KEEP_ROWS = 10000
+MAX_JOURNAL_RESPONSE_BYTES = 256 * 1024
 AUDIT_KEEP_ROWS = 50000
+
+_JOURNAL_PRIVATE_KEYS = frozenset({
+    "session_secret", "resume_token", "_gateway_attestation",
+    "_verified_gateway_principal", "x_ff_hub_key", "x_ff3_key",
+})
+_JOURNAL_SECRET_TEXT_PATTERNS = (
+    re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(
+        r"(?i)(?:(?<=[^A-Za-z0-9_-])|^)([\"']?[A-Za-z0-9_-]*(?:session_secret|resume_token|api[_-]?key|access_token|private_key|client_secret|password|passwd)[A-Za-z0-9_-]*[\"']?\s*[:=]\s*)([\"']?)([^\s&;,\"'}\]]{4,})([\"']?)"
+    ),
+)
+_JOURNAL_NON_SECRET_SUFFIXES = ("_required", "_enabled", "_disabled", "_count", "_verified", "_present", "_allowed", "_managed")
+_JOURNAL_BOOL_LITERALS = frozenset({"true", "false", "null", "none"})
+
+
+def _scrub_journal_text(text: str) -> str:
+    out = _JOURNAL_SECRET_TEXT_PATTERNS[0].sub(lambda m: m.group(1) + "<redacted>", text)
+
+    def _sub(match: re.Match[str]) -> str:
+        prefix = match.group(1)
+        val = match.group(3)
+        key_clean = prefix.split(":")[0].split("=")[0].strip(" \"'").lower().replace("-", "_")
+        if val.lower() in _JOURNAL_BOOL_LITERALS or any(key_clean.endswith(s) for s in _JOURNAL_NON_SECRET_SUFFIXES):
+            return match.group(0)
+        return prefix + match.group(2) + "<redacted>" + match.group(4)
+
+    return _JOURNAL_SECRET_TEXT_PATTERNS[1].sub(_sub, out)
+
+
+def _scrub_journal_value(value: Any, *, max_str: int | None = None) -> Any:
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            key_str = str(key)
+            if key_str.lower() in _JOURNAL_PRIVATE_KEYS and not isinstance(item, (bool, int, float)):
+                out[key_str] = "<redacted>"
+            else:
+                out[key_str] = _scrub_journal_value(item, max_str=max_str)
+        return out
+    if isinstance(value, list):
+        return [_scrub_journal_value(item, max_str=max_str) for item in value]
+    if isinstance(value, str):
+        cleaned = _scrub_journal_text(value)
+        if max_str is not None and len(cleaned) > max_str:
+            cleaned = cleaned[:max_str] + "...<journal_truncated>"
+        return cleaned
+    return value
+
+
+def _encode_journal_response(payload: dict[str, Any]) -> str:
+    scrubbed = _scrub_journal_value(payload)
+    encoded = json.dumps(scrubbed, ensure_ascii=False, default=str)
+    if len(encoded.encode("utf-8", errors="replace")) > MAX_JOURNAL_RESPONSE_BYTES:
+        bounded = _scrub_journal_value(payload, max_str=8192)
+        if isinstance(bounded, dict):
+            bounded["journal_response_truncated"] = True
+        encoded = json.dumps(bounded, ensure_ascii=False, default=str)
+        if len(encoded.encode("utf-8", errors="replace")) > MAX_JOURNAL_RESPONSE_BYTES:
+            encoded = json.dumps(
+                {"journal_response_truncated": True, "summary_only": True},
+                ensure_ascii=False,
+            )
+    return encoded
 RESOURCE_KINDS = frozenset({
     "browser_tab", "owner_chrome_hidden_target", "window", "process", "terminal",
     "file", "directory", "app_session", "connection", "custom",
@@ -170,9 +236,16 @@ class HubStore:
                             and isinstance(resume_token, str) and bool(resume_token)
                             and secrets.compare_digest(row["resume_hash"], _hash(resume_token)))
                 if not token_ok:
+                    prior_state = row["state"]
+                    msg = (
+                        "this agent/task was registered earlier; prove ownership with its latest resume_token"
+                        if prior_state == "active"
+                        else f"this agent/task had a previous {prior_state} session; use a new unique task_id or prove ownership with its latest resume_token"
+                    )
                     raise HubError("SESSION_ACTIVE_ELSEWHERE",
-                                   "this agent/task was registered earlier; prove ownership with its latest resume_token",
-                                   session_id=row["session_id"], idle_seconds=round(now - row["last_seen_at"], 1),
+                                   msg,
+                                   session_id=row["session_id"], session_state=prior_state,
+                                   idle_seconds=round(now - row["last_seen_at"], 1),
                                    resume_token_required=True, retry_safe=False)
             session_id = "ses-" + uuid.uuid4().hex
             secret, resume = entry_secret or secrets.token_urlsafe(32), secrets.token_urlsafe(32)
@@ -508,10 +581,11 @@ class HubStore:
             with self._lock:
                 state = "unknown" if exc.details.get("outcome_unknown") is True else "failed"
                 self._db.execute("UPDATE journal SET state=?, finished_at=?, response=? WHERE request_key=?",
-                                 (state, self.clock(), json.dumps({"code": exc.code, "message": exc.message, "details": exc.details,
-                                                            "retry_safe": exc.details.get("retry_safe") is True
-                                                            and exc.details.get("attempted") is not True},
-                                                           ensure_ascii=False, default=str), key))
+                                 (state, self.clock(), _encode_journal_response({
+                                     "code": exc.code, "message": exc.message, "details": exc.details,
+                                     "retry_safe": exc.details.get("retry_safe") is True
+                                     and exc.details.get("attempted") is not True,
+                                 }), key))
                 self._running.discard(key)
             raise
         except BaseException:
@@ -521,7 +595,7 @@ class HubStore:
             raise
         with self._lock:
             self._db.execute("UPDATE journal SET state='completed', finished_at=?, response=? WHERE request_key=?",
-                             (self.clock(), json.dumps(result, ensure_ascii=False, default=str), key))
+                             (self.clock(), _encode_journal_response(result), key))
             self._running.discard(key)
         return {**result, "deduplicated": False}
 
@@ -580,6 +654,12 @@ class HubStore:
             now = self.clock()
             journal = self._db.execute("DELETE FROM journal WHERE state IN ('completed','failed') AND finished_at<?",
                                        (now - JOURNAL_KEEP_SECONDS,)).rowcount
+            journal += self._db.execute(
+                "DELETE FROM journal WHERE state IN ('completed','failed') AND request_key NOT IN ("
+                "SELECT request_key FROM journal WHERE state IN ('completed','failed') "
+                "ORDER BY COALESCE(finished_at, started_at) DESC LIMIT ?)",
+                (JOURNAL_KEEP_ROWS,),
+            ).rowcount
             released = self._db.execute("DELETE FROM resources WHERE state='released' AND released_at<?",
                                         (now - JOURNAL_KEEP_SECONDS,)).rowcount
             top = self._db.execute("SELECT MAX(id) FROM audit").fetchone()[0] or 0

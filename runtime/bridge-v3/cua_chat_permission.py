@@ -42,6 +42,35 @@ ROUTE_SEARCH_COMMANDS = frozenset({
 })
 MAX_JOURNAL_BYTES = 2 * 1024 * 1024
 _ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+_REFUSAL_EXACT_RE = re.compile(
+    r"^\s*(?:no|nope|nah|cancel|cancelled|canceled|stop|abort|deny|denied|reject|rejected|refuse|refused|never|forbid|forbidden|"
+    r"нет|неа|отмена|отмени|отменить|стоп|нельзя|не\s+надо|не\s+делай|не\s+трогай|не\s+разрешаю|запрещаю|отклоняю)"
+    r"[\s.!?,;:-]*$",
+    re.IGNORECASE,
+)
+_REFUSAL_LEAD_RE = re.compile(
+    r"^\s*(?:no|nope|nah|cancel|stop|abort|deny|reject|refuse|don't|dont|do\s+not|never|forbid|"
+    r"нет|неа|отмена|отмени|отменить|стоп|не\s+надо|не\s+делай|не\s+трогай|не\s+разрешаю|запрещаю|нельзя)"
+    r"(?:[\s,!.;:-]+|$)",
+    re.IGNORECASE,
+)
+_REFUSAL_PHRASE_RE = re.compile(
+    r"(?:^|[\s,!.;:-])(?:не\s+разрешаю|не\s+делай|не\s+надо|не\s+трогай|отмен(?:и|ить)\s+(?:это|действие|запрос|операцию)|"
+    r"do\s+not\s+(?:run|execute|delete|kill|proceed|do\s+this)|don'?t\s+(?:run|execute|delete|kill|proceed|do\s+this)|"
+    r"i\s+do\s+not\s+(?:approve|consent|allow))(?=$|[\s,!.;:-])",
+    re.IGNORECASE,
+)
+
+
+def _is_refusal_quote(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return False
+    return bool(
+        _REFUSAL_EXACT_RE.match(stripped)
+        or _REFUSAL_LEAD_RE.match(stripped)
+        or _REFUSAL_PHRASE_RE.search(stripped)
+    )
 
 
 class ChatPermissionError(ValueError):
@@ -101,6 +130,8 @@ class ChatPermissionPolicy:
         quote = permission.get("quote")
         if not isinstance(quote, str) or not 2 <= len(quote.strip()) <= 2000:
             raise ChatPermissionError("CHAT_PERMISSION_QUOTE_REQUIRED")
+        if _is_refusal_quote(quote):
+            raise ChatPermissionError("CHAT_PERMISSION_REFUSAL_REJECTED")
         for name in ("agent_id", "task_id"):
             value = args.get(name)
             if not isinstance(value, str) or not _ID.fullmatch(value):
@@ -155,6 +186,8 @@ class ChatPermissionPolicy:
         quote = permission.get("quote")
         if not isinstance(quote, str) or not 2 <= len(quote.strip()) <= 2000:
             raise ChatPermissionError("CHAT_PERMISSION_QUOTE_REQUIRED")
+        if _is_refusal_quote(quote):
+            raise ChatPermissionError("CHAT_PERMISSION_REFUSAL_REJECTED")
         for name in ("agent_id", "task_id"):
             value = args.get(name)
             if not isinstance(value, str) or not _ID.fullmatch(value):

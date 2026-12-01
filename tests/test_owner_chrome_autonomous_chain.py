@@ -1219,7 +1219,10 @@ class OwnerChromeAutonomousChainTests(unittest.TestCase):
             # the production Bridge always derives both from BRIDGE_ROOT/state/hub.
             gw.state_dir = hub_state
             sess = gw.call({"op": "session_open", "args": {"agent_id": "chatgpt-gpt6-owner-browser", "task_id": "real-c158-form"}})
-            auth = {"session_id": sess["session_id"], "session_secret": sess["session_secret"]}
+            self.assertNotIn("session_secret", sess)
+            self.assertNotIn("resume_token", sess)
+            self.assertEqual(sess.get("session_auth"), "gateway_managed")
+            auth = {"session_id": sess["session_id"]}
             opened = gw.call({
                 **auth, "op": "owner_chrome_hidden", "request_key": "rc158-open-0001",
                 "args": {"command": "open", "url": f"{base_url}/form"},

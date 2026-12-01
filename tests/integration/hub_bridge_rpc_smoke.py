@@ -104,7 +104,7 @@ def main():
             def call(op, args=None, session=None, key=None, expected=None):
                 request = {"op": op, "args": args or {}}
                 if session:
-                    request.update(session_id=session["session_id"], session_secret=session["session_secret"])
+                    request["session_id"] = session["session_id"]
                 if key:
                     request["request_key"] = key
                 response = rpc(port, secret, "hub", request, "hub-smoke-rpc")
@@ -112,7 +112,10 @@ def main():
                     verify(response.get("error_code") == expected, "EXPECTED_" + expected + "_GOT_" + str(response.get("error_code")))
                     return response
                 verify(response.get("ok") is True, "HUB_RPC_" + op + "_" + str(response.get("error_code")))
-                return response["result"]
+                result = response["result"]
+                raw_json = json.dumps(result)
+                verify("session_secret" not in raw_json and "resume_token" not in raw_json, "GATEWAY_LEAKED_SESSION_CREDENTIALS")
+                return result
 
             caps = rpc(port, secret, "capabilities", {}, "hub-live-discovery")["result"]
             verify(caps["features"]["universal_agent_runtime"]["enabled"] is True and "hub" in caps["operations"], "LIVE_HUB_DISCOVERY_MISSING")

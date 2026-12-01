@@ -236,6 +236,8 @@ def register(core: Any) -> None:
             except OSError: return
             for child in children:
                 if len(items)>=max_items: return
+                if getattr(core, 'is_protected_secret_path', None) and core.is_protected_secret_path(child):
+                    continue
                 try:
                     st=child.stat(); rel=child.relative_to(root).as_posix()
                     items.append({'name':child.name,'relative_path':rel,'path':str(child),'depth':level,'is_dir':child.is_dir(),'bytes':None if child.is_dir() else st.st_size,'mtime':int(st.st_mtime*1000)})
@@ -296,7 +298,7 @@ def register(core: Any) -> None:
         if path.is_file() and path.suffix.lower() in DOCX_EXTS|XLSX_EXTS|PDF_EXTS:
             try:
                 _,meta=_smart_extract(path,args.get('range')); info['document']=meta
-            except Exception as exc: info['document_error']=str(exc)[:500]
+            except Exception as exc: info['document_error']=core.redact_string(type(exc).__name__)[:500]
         return info
 
     def search_worker(search_id:str, spec:dict[str,Any])->None:
@@ -315,12 +317,14 @@ def register(core: Any) -> None:
                 hay=text.lower() if ignore else text
                 return needle in hay
             candidates=[]
-            if root.is_file(): candidates=[root]
+            is_denied = getattr(core, 'is_protected_secret_path', lambda _p: False)
+            if root.is_file(): candidates=[] if is_denied(root) else [root]
             else:
                 for base,dirs,files in os.walk(root):
-                    dirs[:]=[d for d in dirs if include_hidden or not d.startswith('.')]
+                    dirs[:]=[d for d in dirs if (include_hidden or not d.startswith('.')) and not is_denied(Path(base)/d)]
                     for name in files:
-                        if include_hidden or not name.startswith('.'): candidates.append(Path(base)/name)
+                        cand=Path(base)/name
+                        if (include_hidden or not name.startswith('.')) and not is_denied(cand): candidates.append(cand)
                     if search_type in {'files','name'}:
                         for name in dirs:
                             if matcher(name):
@@ -351,7 +355,7 @@ def register(core: Any) -> None:
             with SEARCH_LOCK:
                 entry['status']='stopped' if entry['stop'] else 'completed'; entry['ended_at']=_now_ms(); entry['truncated']=len(entry['results'])>=max_results
         except Exception as exc:
-            with SEARCH_LOCK: entry['status']='error'; entry['error']=f'{type(exc).__name__}: {exc}'[:1000]; entry['ended_at']=_now_ms()
+            with SEARCH_LOCK: entry['status']='error'; entry['error']=getattr(exc,'code',type(exc).__name__)[:1000]; entry['ended_at']=_now_ms()
 
     def start_search(args:dict[str,Any])->dict[str,Any]:
         sid=_next_search_id(); entry={'search_id':sid,'status':'running','started_at':_now_ms(),'ended_at':None,'results':[],'stop':False,'truncated':False,'spec':core.redact(args)}

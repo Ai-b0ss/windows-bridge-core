@@ -26,7 +26,8 @@ def agent_workflows() -> dict:
             "route_plan_request": {"op": "route_plan", "args": {"surface": "browser", "capability": "owner_profile_hidden"}},
             "session_bootstrap": {"op": "session_open", "args": {"agent_id": "<stable-agent-id>", "task_id": "<stable-task-id>"}},
             "session_required_for_work": True,
-            "session_secret_must_remain_private": True,
+            "session_auth": "gateway_managed",
+            "session_credentials_local_only": True,
             "stable_client_identity": (
                 "The authenticated local FF Windows Bridge gateway automatically provisions a HMAC key "
                 "and receives scoped permission for owner Chrome hidden tabs, scripts, reads and owned resources without manual grants. "
@@ -41,7 +42,7 @@ def agent_workflows() -> dict:
                 "Default and Profile 1 are distinct on-disk profile directories; never assume they are equivalent."
             ),
             "request_key_required_for_mutations": True,
-            "resume_requires_saved_token": True,
+            "explicit_resume_op": "session_resume",
             "foreground_input_available": False,
             "discovery_is_task_proof": False,
             "instruction": (

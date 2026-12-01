@@ -128,6 +128,19 @@ def _write_private_windows_key(path: Path, raw_key: bytes) -> None:
             kernel.CloseHandle(handle)
         kernel.LocalFree(security_descriptor)
 
+def _read_key_if_valid(state_dir: str | Path, *, wait_seconds: float = 0.0) -> bytes | None:
+    key = _key(state_dir)
+    if key is not None or wait_seconds <= 0:
+        return key
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        time.sleep(0.01)
+        key = _key(state_dir)
+        if key is not None:
+            return key
+    return None
+
+
 def ensure_gateway_key(state_dir: str | Path) -> bool:
     """One-time local Bridge gateway initialization; no request-supplied grants.
 
@@ -140,6 +153,10 @@ def ensure_gateway_key(state_dir: str | Path) -> bool:
     if _key(state_dir) is not None:
         return False
     if path.exists():
+        # Another thread/process may have just created the file with exclusive
+        # sharing while flushing its 64 hex bytes; wait briefly before failing closed.
+        if _read_key_if_valid(state_dir, wait_seconds=0.5) is not None:
+            return False
         raise ValueError("GATEWAY_KEY_INVALID")
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -154,7 +171,7 @@ def ensure_gateway_key(state_dir: str | Path) -> bool:
                 os.fsync(stream.fileno())
             os.chmod(path, 0o600)
     except FileExistsError:
-        if _key(state_dir) is not None:
+        if _read_key_if_valid(state_dir, wait_seconds=1.0) is not None:
             return False
         raise ValueError("GATEWAY_KEY_INVALID") from None
     except BaseException:

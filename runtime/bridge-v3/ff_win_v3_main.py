@@ -41,7 +41,7 @@ def _hub_rpc(args):
     try:
         return _HUB_GATEWAY.call(args)
     except HubGatewayError as exc:
-        raise core.RPCError(exc.code, details=exc.details) from None
+        raise core.RPCError(exc.code, exc.message, details=exc.details) from None
 
 
 core.OPS["hub"] = _hub_rpc
@@ -845,14 +845,20 @@ def _install_durable_requests() -> None:
 
     _orig_dispatch = core.dispatch
     def _journaled_dispatch(request: dict[str, Any]) -> dict[str, Any]:
-        if isinstance(request, dict) and request.get("dedupe_key") is not None and request.get("op") != "request_status":
+        # Hub maintains its own (agent_id, task_id, request_key) journal and retry
+        # semantics; never wrap op="hub" in the global Bridge dedupe journal.
+        if (
+            isinstance(request, dict)
+            and request.get("dedupe_key") is not None
+            and request.get("op") not in {"request_status", "hub"}
+        ):
             op_name = request.get("op")
             raw_dk = request.get("dedupe_key")
             payload = {"op": op_name, "args": request.get("args"), "target_device": request.get("target_device")}
             try:
                 rk = _derive_dedupe_journal_key(op_name, raw_dk)
                 outcome = journal.execute(rk, payload, lambda: _orig_dispatch(request))
-                if outcome.get("state") == "completed" and isinstance(outcome.get("response"), dict):
+                if outcome.get("state") in {"completed", "failed"} and isinstance(outcome.get("response"), dict):
                     return outcome["response"]
                 raise core.RPCError("REQUEST_OUTCOME_UNKNOWN", details={"request_key": rk, "retry_safe": False})
             except RequestJournalError as exc:

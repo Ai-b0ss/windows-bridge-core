@@ -2580,9 +2580,11 @@ class Hub:
             return journaled(lambda: self._close_session(session, audit_event="task_cancel"))
 
         if op == "session_heartbeat":
-            return {"ok": True, **session}
+            public_session = {k: v for k, v in session.items() if not str(k).startswith("_")}
+            return {"ok": True, **public_session}
         if op == "session_status":
-            return {**session, "resources": self.store.resources(session_id=session["session_id"])}
+            public_session = {k: v for k, v in session.items() if not str(k).startswith("_")}
+            return {**public_session, "resources": self.store.resources(session_id=session["session_id"])}
         if op == "session_close":
             # Legacy unkeyed close remains supported; keyed close is journaled and
             # safely deduplicated even after the session transitions to closed.
@@ -2734,14 +2736,14 @@ def make_handler(hub: Hub, key: str) -> type:
             return
 
         def _reply(self, status: int, body: dict) -> None:
-            data = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
+            data = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8", errors="replace")
             try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
                 self.wfile.write(data)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                 hub.store.audit("client_disconnected", reply_committed=True)
 
         def do_POST(self) -> None:
@@ -2945,14 +2947,14 @@ def _make_standby_handler(
             return
 
         def _reply(self, status: int, body: dict) -> None:
-            data = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
+            data = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8", errors="replace")
             try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
                 self.wfile.write(data)
-            except OSError:
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                 pass
 
         def do_POST(self) -> None:
@@ -3282,7 +3284,7 @@ class HubHTTPServer(http.server.ThreadingHTTPServer):
 def ensure_running(state_dir: Path | None = None, *, python: str | None = None, wait_seconds: float = 20.0) -> dict:
     """Start the Hub if it is not running. Safe to call from several Bridge instances at once."""
     state_dir = Path(state_dir) if state_dir else default_state_dir()
-    client = HubClient(state_dir, timeout=5)
+    client = HubClient(state_dir, timeout=10)
 
     def ready():
         endpoint = client.endpoint()
@@ -3296,6 +3298,7 @@ def ensure_running(state_dir: Path | None = None, *, python: str | None = None, 
     except HubError:
         pass
     state_dir.mkdir(parents=True, exist_ok=True)
+    proc = None
     with open(state_dir / "hub.log", "ab", buffering=0) as log:
         if log.tell() > 2 * 1024 * 1024:
             log.truncate(0)
@@ -3304,16 +3307,26 @@ def ensure_running(state_dir: Path | None = None, *, python: str | None = None, 
         options = dict(stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=str(PACKAGE), close_fds=True)
         try:
             # Leave the starter's job object so the Hub outlives a Bridge restart (CREATE_BREAKAWAY_FROM_JOB).
-            subprocess.Popen(argv, creationflags=flags | 0x01000000, **options)
+            proc = subprocess.Popen(argv, creationflags=flags | 0x01000000, **options)
         except OSError:
             # The job forbids breakaway: the Hub still runs, but ends with its starter; state is on disk either way.
-            subprocess.Popen(argv, creationflags=flags, **options)
+            proc = subprocess.Popen(argv, creationflags=flags, **options)
     deadline = time.monotonic() + wait_seconds
+    already_running = False
     while time.monotonic() < deadline:
         try:
             return ready()
         except HubError:
+            if proc is not None and proc.poll() == 3:
+                already_running = True
             time.sleep(0.1)
+    # Final retry when the spawned helper exited with rc=3 (HUB_ALREADY_RUNNING),
+    # meaning another Hub instance already holds the lease and may have been momentarily busy.
+    if already_running:
+        try:
+            return ready()
+        except HubError:
+            pass
     raise HubError("HUB_START_FAILED", "the Hub did not start", log=str(state_dir / "hub.log"), retry_safe=True)
 
 

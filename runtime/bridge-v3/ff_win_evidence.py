@@ -3,20 +3,43 @@ from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
+import sys
 import time
 try:
     from ff_win_v3_security import scrub_text
 except ImportError:
     from tools.ff_win_v3_security import scrub_text
 
-def redact(value):
+_EVIDENCE_SENSITIVE_PARTS = (
+    "token", "secret", "cookie", "password", "passwd", "authorization",
+    "credential", "api_key", "apikey", "private_key", "bearer", "hmac",
+    "signature", "attestation", "x_ff3_key", "x_ff_hub_key", "gateway_key",
+    "signing_key", "session_seed", "listener_share",
+)
+
+
+def _live_bridge_secret() -> str | None:
+    agent_mod = sys.modules.get("ff_win_v3_agent")
+    state = getattr(agent_mod, "STATE", None) if agent_mod is not None else None
+    secret = getattr(state, "secret", None)
+    return secret if isinstance(secret, str) and len(secret) >= 8 else None
+
+
+def redact(value, *, bridge_secret: str | None = None):
+    secret = bridge_secret if bridge_secret is not None else _live_bridge_secret()
     if isinstance(value, dict):
-        return {str(k): "<redacted>" if any(x in str(k).lower().replace("-", "_") for x in
-                ("token", "secret", "cookie", "password", "authorization", "credential", "api_key", "private_key"))
-                else redact(v) for k, v in value.items()}
+        out = {}
+        for k, v in value.items():
+            key_str = str(k)
+            normalized = key_str.lower().replace("-", "_")
+            if any(x in normalized for x in _EVIDENCE_SENSITIVE_PARTS) and not isinstance(v, (bool, int, float)):
+                out[key_str] = "<redacted>"
+            else:
+                out[key_str] = redact(v, bridge_secret=secret)
+        return out
     if isinstance(value, (tuple, list)):
-        return [redact(v) for v in value]
-    return scrub_text(value) if isinstance(value, str) else value
+        return [redact(v, bridge_secret=secret) for v in value]
+    return scrub_text(value, secret) if isinstance(value, str) else value
 
 class TaskEvidence:
     def __init__(self, root, *, max_rows=2000, max_bytes=8*1024*1024, ttl_seconds=7*86400):
