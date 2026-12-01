@@ -95,7 +95,7 @@ def _scrub_value(value: Any, secret_values: tuple[str, ...] = ()) -> Any:
     return value
 
 
-def _windows_private_security_descriptor():
+def _windows_private_security_descriptor(*, inheritable: bool = False):
     """Build a Windows SECURITY_DESCRIPTOR granting FullControl only to SY, BA and current user."""
     import ctypes
     from ctypes import wintypes
@@ -143,7 +143,8 @@ def _windows_private_security_descriptor():
     finally:
         kernel.CloseHandle(token)
 
-    sddl = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + sid_string + ")"
+    flags = "OICI" if inheritable else ""
+    sddl = f"D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};FA;;;{sid_string})"
     security_descriptor = ctypes.c_void_p()
     check(
         advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -168,7 +169,7 @@ def _ensure_private_dir(path: Path) -> None:
     import ctypes
     from ctypes import wintypes
 
-    kernel, security_descriptor = _windows_private_security_descriptor()
+    kernel, security_descriptor = _windows_private_security_descriptor(inheritable=True)
 
     class SecurityAttributes(ctypes.Structure):
         _fields_ = [
@@ -187,6 +188,56 @@ def _ensure_private_dir(path: Path) -> None:
             if error_code != 183:  # ERROR_ALREADY_EXISTS
                 raise OSError(error_code, "CreateDirectoryW(private gateway dir)")
     finally:
+        kernel.LocalFree(security_descriptor)
+
+
+def _ensure_private_lock_file(path: Path) -> None:
+    """Create the cross-process lock file with an explicit protected owner-only DACL if absent."""
+    if path.exists():
+        return
+    _ensure_private_dir(path.parent)
+    if os.name != "nt":
+        try:
+            fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+            os.close(fd)
+        except FileExistsError:
+            pass
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel, security_descriptor = _windows_private_security_descriptor(inheritable=False)
+
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [
+            ("nLength", wintypes.DWORD),
+            ("lpSecurityDescriptor", ctypes.c_void_p),
+            ("bInheritHandle", wintypes.BOOL),
+        ]
+
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        ctypes.POINTER(SecurityAttributes), wintypes.DWORD,
+        wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    attrs = SecurityAttributes(ctypes.sizeof(SecurityAttributes), security_descriptor, False)
+    handle = None
+    try:
+        # GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, CREATE_NEW
+        handle = kernel.CreateFileW(
+            str(path), 0x80000000 | 0x40000000, 0x1 | 0x2, ctypes.byref(attrs),
+            1, 0x80, None,
+        )
+        invalid = ctypes.c_void_p(-1).value
+        if handle == invalid:
+            error_code = ctypes.get_last_error()
+            if error_code not in (80, 183):  # ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS
+                raise OSError(error_code, "CreateFileW(private gateway lock)")
+            handle = None
+    finally:
+        if handle is not None and handle != ctypes.c_void_p(-1).value:
+            kernel.CloseHandle(handle)
         kernel.LocalFree(security_descriptor)
 
 
@@ -272,6 +323,7 @@ class _GatewaySessionStore:
             yield False
             return
         with _thread_lock_for(self.lock_path):
+            _ensure_private_lock_file(self.lock_path)
             with self.lock_path.open("a+b") as stream:
                 stream.seek(0)
                 if os.name == "nt":

@@ -283,9 +283,18 @@ def _protected_secret_roots() -> tuple[tuple[Path, ...], tuple[Path, ...], tuple
     Resolving through os.path.realpath ensures NTFS junctions (such as
     %LOCALAPPDATA%\\FF-Windows-Bridge -> K:\\FF-Windows-Bridge) map to the
     exact same physical paths and cannot bypass the denylist.
+    Also includes the parent root when running under prelogin-runtime (port 39076)
+    and the default user FF-Windows-Bridge root so fallback instances can never
+    read primary Bridge/Hub secrets.
     """
+    candidates: list[Path] = [BRIDGE_ROOT, V3_ROOT.parent]
+    for base in (BRIDGE_ROOT, V3_ROOT.parent):
+        if base.name.lower() == "prelogin-runtime":
+            candidates.append(base.parent)
+    default_root = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "FF-Windows-Bridge"
+    candidates.append(default_root)
     roots: list[Path] = []
-    for candidate in (BRIDGE_ROOT, V3_ROOT.parent):
+    for candidate in candidates:
         try:
             canon = _canonical_path(candidate)
         except OSError:
@@ -299,11 +308,29 @@ def _protected_secret_roots() -> tuple[tuple[Path, ...], tuple[Path, ...], tuple
         denied_files.append(_canonical_path(SECRET_PATH))
     except OSError:
         pass
+    explicit_hub_state = os.environ.get("FF_HUB_STATE")
+    if explicit_hub_state:
+        try:
+            env_hub_dir = _canonical_path(Path(explicit_hub_state))
+            hub_dirs.append(env_hub_dir)
+            denied_files.extend([
+                _canonical_path(env_hub_dir / "hub.key"),
+                _canonical_path(env_hub_dir / "bridge-client-principal.key"),
+            ])
+            denied_dirs.extend([
+                _canonical_path(env_hub_dir / "gateway-sessions"),
+                _canonical_path(env_hub_dir / "vault"),
+                _canonical_path(env_hub_dir / "clients"),
+                _canonical_path(env_hub_dir / "entry-authority"),
+            ])
+        except OSError:
+            pass
     for root in roots:
         denied_files.append(_canonical_path(root / "bridge-v3" / "secret"))
         denied_files.append(_canonical_path(root / "prelogin-runtime" / "bridge-v3" / "secret"))
         hub_dir = _canonical_path(root / "state" / "hub")
-        hub_dirs.append(hub_dir)
+        if hub_dir not in hub_dirs:
+            hub_dirs.append(hub_dir)
         denied_files.append(_canonical_path(hub_dir / "hub.key"))
         denied_files.append(_canonical_path(hub_dir / "bridge-client-principal.key"))
         denied_dirs.extend([

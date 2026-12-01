@@ -349,10 +349,12 @@ class TestHubGatewayManagedSessions(unittest.TestCase):
         opened = self.gateway.call({"op": "session_open", "args": {"agent_id": "acl-agent", "task_id": "acl-task"}})
         sid = opened["session_id"]
         store_dir = self.root / "state" / "hub" / "gateway-sessions"
+        lock_file = store_dir / "store.lock"
         files = list(store_dir.glob("*.json"))
         self.assertEqual(len(files), 1)
+        self.assertTrue(lock_file.is_file())
         clean_env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
-        for target in (store_dir, files[0]):
+        for target in (store_dir, lock_file, files[0]):
             escaped = str(target).replace("'", "''")
             ps = (
                 "$ErrorActionPreference='Stop';"
@@ -370,11 +372,12 @@ class TestHubGatewayManagedSessions(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             acl = json.loads(proc.stdout)
-            self.assertIs(acl["Protected"], True, acl)
+            self.assertIs(acl["Protected"], True, (target, acl))
             expected_sids = {"S-1-5-18", "S-1-5-32-544", acl["CurrentUserSid"]}
-            self.assertEqual({e["Sid"] for e in acl["Entries"]}, expected_sids, acl)
-            self.assertTrue(all(e["Inherited"] is False for e in acl["Entries"]), acl)
-            self.assertTrue(all(e["Type"] == "Allow" for e in acl["Entries"]), acl)
+            self.assertEqual({e["Sid"] for e in acl["Entries"]}, expected_sids, (target, acl))
+            self.assertTrue(all(e["Inherited"] is False for e in acl["Entries"]), (target, acl))
+            self.assertTrue(all("FullControl" in e["Rights"] for e in acl["Entries"]), (target, acl))
+            self.assertTrue(all(e["Type"] == "Allow" for e in acl["Entries"]), (target, acl))
         self.gateway.call({"op": "session_close", "session_id": sid, "request_key": "close-acl-0001", "args": {}})
 
 

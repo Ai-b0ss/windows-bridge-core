@@ -208,6 +208,51 @@ class TestTrackAAndTrackBHardening(unittest.TestCase):
             self.assertEqual(res["hub_dedupe_code"], "HUB_FEATURE_DISABLED")
             self.assertEqual(res["hub_dedupe_journal_state"], "not_found")
 
+    def test_prelogin_runtime_39076_denies_primary_bridge_and_hub_secrets(self):
+        with tempfile.TemporaryDirectory(prefix="ff-prelogin-sec-") as td:
+            primary_root = Path(td)
+            prelogin_root = primary_root / "prelogin-runtime"
+            (primary_root / "bridge-v3").mkdir(parents=True)
+            (primary_root / "bridge-v3" / "secret").write_text("primary-secret-value-123456", encoding="ascii")
+            (primary_root / "state" / "hub" / "gateway-sessions").mkdir(parents=True)
+            (primary_root / "state" / "hub" / "hub.key").write_text("hub-secret-key-value-123456", encoding="ascii")
+            (primary_root / "state" / "hub" / "gateway-sessions" / "store.lock").write_text("", encoding="ascii")
+            (primary_root / "state" / "hub" / "gateway-sessions" / "abc.json").write_text('{"session_secret":"s1"}', encoding="utf-8")
+            (primary_root / "state" / "cf-flight-controller").mkdir(parents=True)
+            (primary_root / "state" / "cf-flight-controller" / "flights-journal.json").write_text('{"secret":"s2"}', encoding="utf-8")
+            (primary_root / "safe.txt").write_text("allowed-normal-file\n", encoding="utf-8")
+
+            script = (
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sys.path.insert(0, {str(RUNTIME)!r})\n"
+                "import ff_win_v3_main as main\n"
+                "import ff_win_v3_agent as core\n"
+                f"p = Path({str(primary_root)!r})\n"
+                "out = {}\n"
+                "for k, target in [\n"
+                "  ('primary_secret', p / 'bridge-v3' / 'secret'),\n"
+                "  ('prelogin_secret', p / 'prelogin-runtime' / 'bridge-v3' / 'secret'),\n"
+                "  ('hub_key', p / 'state' / 'hub' / 'hub.key'),\n"
+                "  ('gw_lock', p / 'state' / 'hub' / 'gateway-sessions' / 'store.lock'),\n"
+                "  ('gw_sess', p / 'state' / 'hub' / 'gateway-sessions' / 'abc.json'),\n"
+                "  ('flights', p / 'state' / 'cf-flight-controller' / 'flights-journal.json'),\n"
+                "]:\n"
+                "  out[k] = core.dispatch({'op': 'read_file', 'args': {'path': str(target)}}).get('error_code')\n"
+                "out['safe_ok'] = core.dispatch({'op': 'read_file', 'args': {'path': str(p / 'safe.txt')}}).get('ok')\n"
+                "print(json.dumps(out))\n"
+            )
+            env = {**os.environ, "FF_BRIDGE_ROOT": str(prelogin_root)}
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                capture_output=True, text=True, encoding="utf-8", timeout=30, env=env,
+            )
+            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            res = json.loads(proc.stdout.strip().splitlines()[-1])
+            for k in ("primary_secret", "prelogin_secret", "hub_key", "gw_lock", "gw_sess", "flights"):
+                self.assertEqual(res[k], "PATH_PROTECTED_SECRET_DENIED", (k, res))
+            self.assertTrue(res["safe_ok"])
+
     def test_password_masking_logic_in_browser_readers_and_surrogate_json(self):
         # Verify surrogate-safe JSON encoding never raises UnicodeEncodeError
         payload = {"text": "emoji half \ud83d end"}
