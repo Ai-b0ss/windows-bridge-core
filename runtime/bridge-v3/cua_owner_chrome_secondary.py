@@ -1971,10 +1971,19 @@ class OwnerChromeHiddenSecondaryManager:
                 return False
             time.sleep(0.1)
 
+    def _target_absent_in_browser(self, target_id: str, *, timeout_s: float = 2.0) -> bool:
+        """Return True only when CDP responds to Target.getTargets and confirms target_id is gone."""
+        try:
+            targets = self._cdp.send("Target.getTargets", {}, timeout=max(0.2, float(timeout_s))).get("targetInfos") or []
+        except OwnerChromeSecondaryError:
+            return False
+        return all(t.get("targetId") != target_id for t in targets)
+
     def _close_single_target(self, rec: dict[str, Any], *, timeout_s: float = 5.0) -> dict[str, Any]:
         target_id = rec["target_id"]
         tab_id = rec["tab_id"]
         closed_in_browser = False
+        already_absent = False
         error_code = None
         try:
             res = self._cdp.send("Target.closeTarget", {"targetId": target_id}, timeout=timeout_s)
@@ -1991,23 +2000,164 @@ class OwnerChromeHiddenSecondaryManager:
                     if time.monotonic() >= verify_deadline:
                         break
                     time.sleep(0.05)
+            else:
+                # Target.closeTarget returned success=False (e.g. Chrome already destroyed the target).
+                # Confirm absence via Target.getTargets before evicting; never drop a genuinely live tab.
+                if self._target_absent_in_browser(target_id, timeout_s=min(timeout_s, 2.0)):
+                    closed_in_browser = True
+                    already_absent = True
             if not closed_in_browser:
                 error_code = "TARGET_CLEANUP_UNCONFIRMED"
         except OwnerChromeSecondaryError as exc:
             error_code = exc.code
             closed_in_browser = False
+            # When Chrome rejects Target.closeTarget (e.g. "No target with given id found"),
+            # verify via Target.getTargets that the target is genuinely gone before evicting.
+            if exc.code == "OWNER_CHROME_CDP_REJECTED":
+                if self._target_absent_in_browser(target_id, timeout_s=min(timeout_s, 2.0)):
+                    closed_in_browser = True
+                    already_absent = True
+                    error_code = None
 
-        if closed_in_browser:
+        if closed_in_browser and tab_id:
             self._targets.pop(tab_id, None)
         return {
             "closed": closed_in_browser,
             "tab_id": tab_id,
             "target_id": target_id,
             "target_closed_in_browser": closed_in_browser,
+            **({"already_absent": True} if already_absent else {}),
             "primary_window_untouched": True,
             "route": ROUTE_NAME,
             **({"error_code": error_code} if error_code else {}),
         }
+
+    def close_target(
+        self,
+        target_or_tab_id: str | None = None,
+        *,
+        tab_id: str | None = None,
+        timeout_s: float = 5.0,
+    ) -> dict[str, Any]:
+        """Close a tracked or orphaned hidden target by tab_id or Chrome target_id."""
+        lookup_tab = tab_id if isinstance(tab_id, str) and tab_id else None
+        lookup_raw = target_or_tab_id if isinstance(target_or_tab_id, str) and target_or_tab_id else None
+        if not lookup_tab and not lookup_raw:
+            return {
+                "closed": False,
+                "target_closed_in_browser": False,
+                "error_code": "TARGET_ID_REQUIRED",
+            }
+        with self._lock:
+            rec = self._targets.get(lookup_tab) if lookup_tab else None
+            if rec is None and lookup_raw:
+                rec = self._targets.get(lookup_raw)
+            if rec is None and lookup_raw:
+                for item in self._targets.values():
+                    if item.get("target_id") == lookup_raw:
+                        rec = item
+                        break
+            if rec is not None:
+                return self._close_single_target(rec, timeout_s=timeout_s)
+            if not self._cdp.connected():
+                return {
+                    "closed": False,
+                    "tab_id": lookup_tab,
+                    "target_id": lookup_raw,
+                    "target_closed_in_browser": False,
+                    "already_untracked": True,
+                    "error_code": "OWNER_CHROME_CDP_DISCONNECTED",
+                }
+            # Untracked in self._targets: if a Chrome target_id is available, verify/close via CDP.
+            raw_tid = lookup_raw if (lookup_raw and not lookup_raw.startswith("hsec-")) else None
+            if not raw_tid:
+                return {
+                    "closed": False,
+                    "tab_id": lookup_tab or lookup_raw,
+                    "target_id": None,
+                    "target_closed_in_browser": False,
+                    "already_untracked": True,
+                    "error_code": "TARGET_ID_REQUIRED",
+                }
+            res = self._close_single_target({"tab_id": "", "target_id": raw_tid}, timeout_s=timeout_s)
+            res["tab_id"] = lookup_tab
+            res["already_untracked"] = True
+            return res
+
+    def reconcile_orphaned_targets(
+        self,
+        active_owners: set[str] | frozenset[str],
+        *,
+        min_age_s: float = 60.0,
+        timeout_s: float = 5.0,
+    ) -> dict[str, Any]:
+        """Close or evict in-memory hidden targets whose owning session is no longer active.
+
+        Active owners' targets are never touched. While CDP is disconnected, targets are
+        retained fail-closed. For inactive owners past min_age_s, targets absent from
+        Target.getTargets are evicted immediately and targets still open in Chrome are
+        closed only after verified removal from Target.getTargets.
+        """
+        with self._lock:
+            if self._stopping or not self._targets:
+                return {"checked": 0, "closed": 0, "evicted_absent": 0, "retained": 0, "errors": []}
+            if not self._cdp.connected():
+                return {
+                    "checked": len(self._targets),
+                    "closed": 0,
+                    "evicted_absent": 0,
+                    "retained": len(self._targets),
+                    "skipped_reason": "cdp_disconnected",
+                    "errors": [],
+                }
+            try:
+                target_infos = self._cdp.send("Target.getTargets", {}, timeout=min(timeout_s, 3.0)).get("targetInfos") or []
+            except OwnerChromeSecondaryError as exc:
+                return {
+                    "checked": len(self._targets),
+                    "closed": 0,
+                    "evicted_absent": 0,
+                    "retained": len(self._targets),
+                    "skipped_reason": exc.code,
+                    "errors": [{"code": exc.code}],
+                }
+            live_ids = {t.get("targetId") for t in target_infos if isinstance(t, dict) and t.get("targetId")}
+            now = time.time()
+            checked = 0
+            closed = 0
+            evicted_absent = 0
+            retained = 0
+            errors: list[dict[str, Any]] = []
+            for rec in list(self._targets.values()):
+                if rec.get("owner") in active_owners:
+                    continue
+                age_s = now - float(rec.get("created_at") or 0.0)
+                if age_s < float(min_age_s):
+                    continue
+                checked += 1
+                tid = rec.get("target_id")
+                tab_id = rec.get("tab_id")
+                if tid not in live_ids:
+                    self._targets.pop(tab_id, None)
+                    evicted_absent += 1
+                    continue
+                res = self._close_single_target(rec, timeout_s=timeout_s)
+                if res.get("target_closed_in_browser"):
+                    closed += 1
+                else:
+                    retained += 1
+                    errors.append({
+                        "tab_id": tab_id,
+                        "target_id": tid,
+                        "code": res.get("error_code") or "TARGET_CLEANUP_UNCONFIRMED",
+                    })
+            return {
+                "checked": checked,
+                "closed": closed,
+                "evicted_absent": evicted_absent,
+                "retained": retained,
+                "errors": errors,
+            }
 
     def call(self, op: str, args: dict[str, Any] | None = None, *, timeout: float = 30.0) -> dict[str, Any]:
         args = dict(args or {})
