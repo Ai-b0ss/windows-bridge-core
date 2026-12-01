@@ -960,6 +960,29 @@ class Hub:
         self._permit(session, "owner_chrome_hidden_secondary", {"host": host}, action=f"owner_chrome_hidden.{command}")
         if command == "evaluate":
             self._permit(session, "browser_script", {"host": host}, action="owner_chrome_hidden.evaluate")
+            req_frame_id = args.get("frame_id")
+            req_frame_url = args.get("frame_url")
+            if (isinstance(req_frame_id, str) and req_frame_id.strip()) or (isinstance(req_frame_url, str) and req_frame_url.strip()):
+                resolved_frame_url = None
+                if hasattr(self.owner_chrome_secondary, "resolve_frame_url"):
+                    try:
+                        resolved_frame_url = self.owner_chrome_secondary.resolve_frame_url(
+                            owner,
+                            tab_id,
+                            frame_id=req_frame_id if isinstance(req_frame_id, str) and req_frame_id.strip() else None,
+                            frame_url=req_frame_url if isinstance(req_frame_url, str) and req_frame_url.strip() else None,
+                        )
+                    except OwnerChromeSecondaryError as exc:
+                        raise HubError(
+                            exc.code,
+                            str(exc),
+                            execution_started=bool(exc.details.get("attempted", False)),
+                            retry_safe=bool(exc.details.get("retry_safe", False)),
+                            **exc.details,
+                        ) from None
+                frame_host = _extract_url_host(resolved_frame_url or (req_frame_url if isinstance(req_frame_url, str) else ""))
+                if frame_host and frame_host != host:
+                    self._permit(session, "browser_script", {"host": frame_host}, action="owner_chrome_hidden.evaluate_frame")
         payload = {**base, **{k: v for k, v in args.items() if k not in {"command", "tab_id", "target_id", "expected_host"}}}
         if command in {"reload", "act", "wait_for", "evaluate"} and host:
             payload["expected_host"] = host
