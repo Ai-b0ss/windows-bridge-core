@@ -2,7 +2,7 @@
 
 **Portable, owner-authorized Windows Bridge v3** for local system administration, developer workflows, background browser automation, and bounded GUI control by AI agents.
 
-[![Latest Verified Release](https://img.shields.io/badge/release-v2026.11.16--full--core--r2-blue)](https://github.com/Ai-b0ss/windows-bridge-core/releases/tag/v2026.11.16-full-core-r2)
+[![Latest Verified Release](https://img.shields.io/badge/release-v2026.11.27--full--core-blue)](https://github.com/Ai-b0ss/windows-bridge-core/releases/tag/v2026.11.27-full-core)
 [![Public Core CI](https://github.com/Ai-b0ss/windows-bridge-core/actions/workflows/ci.yml/badge.svg)](https://github.com/Ai-b0ss/windows-bridge-core/actions/workflows/ci.yml)
 [![Candidate Package & RPC Smoke](https://github.com/Ai-b0ss/windows-bridge-core/actions/workflows/candidate-install.yml/badge.svg)](https://github.com/Ai-b0ss/windows-bridge-core/actions/workflows/candidate-install.yml)
 [![Transport & Recovery CI](https://github.com/Ai-b0ss/windows-bridge-core/actions/workflows/prelogin-recovery.yml/badge.svg)](https://github.com/Ai-b0ss/windows-bridge-core/actions/workflows/prelogin-recovery.yml)
@@ -11,7 +11,7 @@
 
 ## Quick Start (Portable Release ZIP)
 
-1. Download **`Windows-Bridge-Full-Core-Remote-20261116-r2-verified.zip`** (and verify against `SHA256SUMS.txt`) from the [**Latest Release (`v2026.11.16-full-core-r2`)**](https://github.com/Ai-b0ss/windows-bridge-core/releases/tag/v2026.11.16-full-core-r2).
+1. Download **`Windows-Bridge-Full-Core-Remote-20261127-verified.zip`** (and verify against `SHA256SUMS.txt`) from the [**Latest Release (`v2026.11.27-full-core`)**](https://github.com/Ai-b0ss/windows-bridge-core/releases/tag/v2026.11.27-full-core).
    - *Do not run `install.ps1` directly from a raw `git clone`: the repository intentionally excludes binary vendor archives (`Python 3.13.9`, `Node.js 22.14.0`, `GitHub CLI 2.101.0`), which are assembled deterministically by `tools/build_portable_release.py`.*
 2. Extract the archive and run **`INSTALL-FRIEND.cmd`** (or `powershell -ExecutionPolicy Bypass -File install.ps1`).
 3. Run **`CHECK-BRIDGE.cmd`** to verify local health (`127.0.0.1:39073`). To start/restart manually: `%LOCALAPPDATA%\FF-Windows-Bridge\START-FF.cmd`.
@@ -21,7 +21,7 @@ Local installation binds **strictly to `127.0.0.1`** under the current Windows u
 
 ---
 
-## Key Capabilities & Architecture (`v2026.11.16-full-core-r2`)
+## Key Capabilities & Architecture (`v2026.11.27-full-core`)
 
 | Subsystem | What It Provides | Reference |
 | :--- | :--- | :--- |
