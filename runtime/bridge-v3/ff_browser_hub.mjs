@@ -1295,10 +1295,15 @@ export class BrowserHub {
     });
   }
 
-  async waitFor({owner, tab_id, condition, timeout_ms}) {
+  async waitFor({owner, tab_id, condition, postcondition, timeout_ms}) {
     const tab = this._live(owner, tab_id);
     return this._serial(tab, async () => {
-      const ok = await this._check(tab, condition || {}, timeout_ms);
+      if (condition !== undefined && condition !== null && postcondition !== undefined && postcondition !== null
+          && JSON.stringify(condition) !== JSON.stringify(postcondition)) {
+        throw new HubError('POSTCONDITION_INVALID', 'conflicting condition and postcondition values', {attempted: false});
+      }
+      const effective = (condition !== undefined && condition !== null) ? condition : postcondition;
+      const ok = await this._check(tab, effective || {}, timeout_ms);
       if (!ok) throw new HubError('WAIT_TIMEOUT', 'the condition did not become true', {retry_safe: true});
       return {tab_id: tab.id, satisfied: true, url: tab.page.url()};
     });

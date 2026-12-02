@@ -767,8 +767,20 @@ class Hub:
                 })
             elif command in {"snapshot", "read", "wait_for", "screenshot"}:
                 self._permit(session, "read_diagnose", action=f"browser.{command}")
-                result = self.browser.call(command, {**base, **{key: args[key] for key in
-                                                                ("target", "max_chars", "condition", "timeout_ms", "full_page") if key in args}})
+                call_args = {**base, **{key: args[key] for key in
+                                        ("target", "max_chars", "condition", "timeout_ms", "full_page") if key in args}}
+                if command == "wait_for" and "postcondition" in args:
+                    if ("condition" in args and args["condition"] is not None
+                            and args["postcondition"] is not None
+                            and args["condition"] != args["postcondition"]):
+                        raise HubError(
+                            "POSTCONDITION_INVALID",
+                            "conflicting condition and postcondition values",
+                            execution_started=False,
+                        )
+                    if call_args.get("condition") is None:
+                        call_args["condition"] = args["postcondition"]
+                result = self.browser.call(command, call_args)
             elif command == "act":
                 foreground = args.get("foreground") is True
                 self._permit(session, "foreground_input" if foreground else "browser_own_tabs",
@@ -2315,6 +2327,10 @@ class Hub:
                         "stale_ref_policy": "Never reinterpret a numeric ref from another snapshot; prefer semantic locators. Nested and top-level snapshot forms supported; conflicting values rejected.",
                         "postcondition": "{type:text_includes|url_equals|url_contains|value_equals|checked_equals}|{text_present}|{text_absent}|{url_contains}|{target,value|checked|state}",
                         "foreground": "unsupported here; use the existing guarded Bridge desktop route",
+                    },
+                    "wait_for": {
+                        "condition": "{type:text_includes|url_equals|url_contains|value_equals|checked_equals}|{text_present}|{text_absent}|{url_contains}|{target,value|checked|state}",
+                        "aliases": ["postcondition"],
                     },
                     "consent_gates": {
                         "hub_policy": "Gate 1: local owner standing grant for owner_chrome_hidden_secondary (supports site-scoped --hosts <host>, --ttl, and immediate `ff_hub.py grant revoke <grant_id>`); checked before any Chrome connection",
