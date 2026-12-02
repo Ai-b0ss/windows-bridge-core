@@ -1973,6 +1973,10 @@ class OwnerChromeHiddenSecondaryManager:
                     "const getComputedStyle=typeof window.getComputedStyle==='function'?window.getComputedStyle.bind(window):globalThis.getComputedStyle;"
                     "const HTMLInputElement=window.HTMLInputElement||globalThis.HTMLInputElement;"
                     "const HTMLTextAreaElement=window.HTMLTextAreaElement||globalThis.HTMLTextAreaElement;"
+                    "const HTMLFormElement=window.HTMLFormElement||globalThis.HTMLFormElement;"
+                    "const HTMLElement=window.HTMLElement||globalThis.HTMLElement;"
+                    "const EventTarget=window.EventTarget||globalThis.EventTarget;"
+                    "const Node=window.Node||globalThis.Node;"
                     "const InputEvent=window.InputEvent||globalThis.InputEvent;"
                     "const Event=window.Event||globalThis.Event;"
                     "const KeyboardEvent=window.KeyboardEvent||globalThis.KeyboardEvent;"
@@ -2231,7 +2235,7 @@ class OwnerChromeHiddenSecondaryManager:
         check_child_frames: bool = False,
     ) -> bool:
         if not isinstance(condition, dict):
-            raise OwnerChromeSecondaryError("POSTCONDITION_REQUIRED", "postcondition dict is required", attempted=False)
+            raise OwnerChromeSecondaryError("POSTCONDITION_REQUIRED", "condition or postcondition dict is required", attempted=False)
         deadline = time.monotonic() + min(max(float(timeout_s), 0.2), 30.0)
 
         def eval_in(target_frame: dict[str, Any] | None) -> bool:
@@ -2867,8 +2871,17 @@ class OwnerChromeHiddenSecondaryManager:
 
             if op == "wait_for":
                 self._check_expected_host(rec, args.get("expected_host"))
-                condition = args.get("condition")
-                t_s = min(max(float(args.get("timeout_ms", 5000)) / 1000.0, 0.2), 30.0)
+                has_cond = "condition" in args and args["condition"] is not None
+                has_post = "postcondition" in args and args["postcondition"] is not None
+                if has_cond and has_post and args["condition"] != args["postcondition"]:
+                    raise OwnerChromeSecondaryError(
+                        "POSTCONDITION_INVALID",
+                        "conflicting condition and postcondition values",
+                        attempted=False,
+                    )
+                condition = args["condition"] if has_cond else args.get("postcondition")
+                raw_timeout_ms = args.get("timeout_ms")
+                t_s = min(max(float(5000 if raw_timeout_ms is None else raw_timeout_ms) / 1000.0, 0.2), 30.0)
                 req_frame_id = args.get("frame_id")
                 req_frame_url = args.get("frame_url")
                 ok = self._check_postcondition(
@@ -3348,6 +3361,22 @@ class OwnerChromeHiddenSecondaryManager:
                     )
 
                 dom_click_js = (
+                    "{"
+                    "const __isSub=(el)=>{"
+                    "if(!el||el.nodeType!==1)return false;"
+                    "const tg=String(el.tagName||'').toUpperCase();"
+                    "const tp=String(el.type||'').toLowerCase();"
+                    "if(tg==='BUTTON')return (tp||'submit')==='submit';"
+                    "if(tg==='INPUT')return tp==='submit'||tp==='image';"
+                    "return false;};"
+                    "const __isDis=(el)=>Boolean(el&&(el.disabled||(typeof el.matches==='function'&&el.matches(':disabled'))));"
+                    "const __resolveSub=(el)=>{"
+                    "if(__isSub(el))return el;"
+                    "if(!el||typeof el.closest!=='function')return null;"
+                    "const tg=String(el.tagName||'').toUpperCase();"
+                    "if(tg==='A'||tg==='BUTTON'||tg==='INPUT'||tg==='SELECT'||tg==='TEXTAREA')return null;"
+                    "const anc=el.closest('button,input');"
+                    "return __isSub(anc)?anc:null;};"
                     "const box=e.getBoundingClientRect();"
                     "const init={bubbles:true,cancelable:true,composed:true,view:window,button:0,"
                     "clientX:box.left+box.width/2,clientY:box.top+box.height/2};"
@@ -3356,7 +3385,48 @@ class OwnerChromeHiddenSecondaryManager:
                     "if(typeof e.focus==='function')e.focus({preventScroll:true});"
                     "for(const [t,c] of [['pointerup','PointerEvent'],['mouseup','MouseEvent']])"
                     "if(typeof window[c]==='function')e.dispatchEvent(new window[c](t,init));"
-                    "e.click();"
+                    "const __subEl=__resolveSub(e);"
+                    "const __FormCtor=window.HTMLFormElement||(typeof HTMLFormElement!=='undefined'?HTMLFormElement:null);"
+                    "const __subForm=(__subEl&&!__isDis(__subEl)&&__subEl.form&&(!__FormCtor||__subEl.form instanceof __FormCtor))?__subEl.form:null;"
+                    "const __FormProto=__FormCtor&&__FormCtor.prototype;"
+                    "const __protoReqSub=(__FormProto&&typeof __FormProto.requestSubmit==='function')?__FormProto.requestSubmit:null;"
+                    "const __protoSub=(__FormProto&&typeof __FormProto.submit==='function')?__FormProto.submit:null;"
+                    "const __ETProto=(window.EventTarget||(typeof EventTarget!=='undefined'?EventTarget:null))?.prototype;"
+                    "const __addL=(__ETProto&&typeof __ETProto.addEventListener==='function')?__ETProto.addEventListener:null;"
+                    "const __remL=(__ETProto&&typeof __ETProto.removeEventListener==='function')?__ETProto.removeEventListener:null;"
+                    "const __NodeProto=(window.Node||(typeof Node!=='undefined'?Node:null))?.prototype;"
+                    "const __isConnGet=__NodeProto?Object.getOwnPropertyDescriptor(__NodeProto,'isConnected')?.get:null;"
+                    "const __isConn=(n)=>__isConnGet?Boolean(__isConnGet.call(n)):Boolean(n&&n.isConnected!==false);"
+                    "const __appendChild=(__NodeProto&&typeof __NodeProto.appendChild==='function')?__NodeProto.appendChild:null;"
+                    "const __ClickCtor=typeof window.PointerEvent==='function'?window.PointerEvent:(typeof window.MouseEvent==='function'?window.MouseEvent:MouseEvent);"
+                    "if(__subEl&&__subForm&&(__protoReqSub||__protoSub)){"
+                    "let __sawSubmit=false,__sawInvalid=false,__intercepted=false,__clickEv=null;"
+                    "const __onSubmit=()=>{__sawSubmit=true;};"
+                    "const __onInvalid=()=>{__sawInvalid=true;};"
+                    "const __onWinClick=(ev)=>{if(ev!==__clickEv)return;if(!ev.defaultPrevented){__intercepted=true;ev.preventDefault();}};"
+                    "if(__addL){__addL.call(__subForm,'submit',__onSubmit,true);__addL.call(__subForm,'invalid',__onInvalid,true);}"
+                    "if(typeof window.addEventListener==='function')window.addEventListener('click',__onWinClick,false);"
+                    "let __clickProceed=true;"
+                    "try{__clickEv=new __ClickCtor('click',init);__clickProceed=e.dispatchEvent(__clickEv);}"
+                    "finally{"
+                    "if(__remL){__remL.call(__subForm,'submit',__onSubmit,true);__remL.call(__subForm,'invalid',__onInvalid,true);}"
+                    "if(typeof window.removeEventListener==='function')window.removeEventListener('click',__onWinClick,false);}"
+                    "const __shouldSubmit=(__intercepted||(__clickProceed&&!__sawSubmit))&&!__sawInvalid"
+                    "&&__isConn(__subEl)&&__isConn(__subForm)&&!__isDis(__subEl)&&__isSub(__subEl)&&__subEl.form===__subForm;"
+                    "if(__shouldSubmit&&!__sawSubmit){"
+                    "const __fallbackProtoSub=()=>{"
+                    "if(!__protoSub)return;"
+                    "const nm=String(__subEl.name||'');"
+                    "const isImg=String(__subEl.tagName||'').toUpperCase()==='INPUT'&&String(__subEl.type||'').toLowerCase()==='image';"
+                    "let inj=null;"
+                    "if(nm&&!isImg&&__appendChild){inj=document.createElement('input');inj.type='hidden';inj.name=nm;inj.value=String(__subEl.value??'');__appendChild.call(__subForm,inj);}"
+                    "__protoSub.call(__subForm);__ffSubmitVia='protoSubmit';"
+                    "if(inj&&typeof window.setTimeout==='function')window.setTimeout(()=>{try{if(inj.parentNode)inj.parentNode.removeChild(inj);}catch(_){}},0);};"
+                    "if(__protoReqSub){try{__protoReqSub.call(__subForm,__subEl);__ffSubmitVia='requestSubmit';}catch(err){if(!err||err.name!=='InvalidStateError')__fallbackProtoSub();}}"
+                    "else{__fallbackProtoSub();}}"
+                    "}else if(typeof e.click==='function'){e.click();}"
+                    "else{e.dispatchEvent(new __ClickCtor('click',init));}"
+                    "}"
                 )
 
                 press_spec = _parse_press_key(key) if operation == "press" and isinstance(key, str) else None
@@ -3369,9 +3439,12 @@ class OwnerChromeHiddenSecondaryManager:
                     "const hasMods=Boolean(ks.ctrlKey||ks.shiftKey||ks.altKey||ks.metaKey);"
                     "let detail='dispatched';"
                     "if(!proceed){detail='prevented_by_page';}"
-                    "else if(ks.key==='Enter'&&!hasMods&&e.tagName!=='TEXTAREA'&&e.form&&typeof e.form.requestSubmit==='function'){"
-                    "const isSub=(e.tagName==='BUTTON'&&(e.type||'submit')==='submit')||(e.tagName==='INPUT'&&['submit','image'].includes(String(e.type||'').toLowerCase()));"
-                    "if(isSub)e.form.requestSubmit(e);else e.form.requestSubmit();detail='form_submitted';}"
+                    "else if(ks.key==='Enter'&&!hasMods&&e.tagName!=='TEXTAREA'&&e.form){"
+                    "const __FC=window.HTMLFormElement||(typeof HTMLFormElement!=='undefined'?HTMLFormElement:null);"
+                    "const __reqSub=(__FC&&__FC.prototype&&typeof __FC.prototype.requestSubmit==='function')?__FC.prototype.requestSubmit:(typeof e.form.requestSubmit==='function'?e.form.requestSubmit:null);"
+                    "if(__reqSub){"
+                    "const isSub=(e.tagName==='BUTTON'&&String(e.type||'submit').toLowerCase()==='submit')||(e.tagName==='INPUT'&&['submit','image'].includes(String(e.type||'').toLowerCase()));"
+                    "if(isSub)__reqSub.call(e.form,e);else __reqSub.call(e.form);detail='form_submitted';}}"
                 )
 
                 action_js = {
@@ -3392,7 +3465,7 @@ class OwnerChromeHiddenSecondaryManager:
                         "e.dispatchEvent(ie);e.dispatchEvent(new Event('change',{bubbles:true}));"
                         "const detail={mode:'dom-value-setter'};"
                     ),
-                    "click": dom_click_js + "const detail={mode:'dom-click'};",
+                    "click": "let __ffSubmitVia=null;" + dom_click_js + "const detail=__ffSubmitVia?{mode:'dom-click',form_submit:__ffSubmitVia}:{mode:'dom-click'};",
                     "select": (
                         "if(e.tagName!=='SELECT')return {error:'TARGET_NOT_SELECT'};"
                         f"const rawVals={json.dumps(value_payload)};"
@@ -3415,6 +3488,7 @@ class OwnerChromeHiddenSecondaryManager:
                         "const isAria=['checkbox','radio','switch'].includes(role);"
                         "if(!isNative&&!isAria)return {error:'TARGET_NOT_EDITABLE'};"
                         "const cur=isNative?Boolean(e.checked):e.getAttribute('aria-checked')==='true';"
+                        "let __ffSubmitVia=null;"
                         "if(!cur){" + dom_click_js + "}"
                         "const after=isNative?Boolean(e.checked):e.getAttribute('aria-checked')==='true';"
                         "if(!after)return {error:'ACTION_NO_EFFECT',attempted:true};"
@@ -3428,6 +3502,7 @@ class OwnerChromeHiddenSecondaryManager:
                         "const isAria=['checkbox','switch'].includes(role);"
                         "if(!isNative&&!isAria)return {error:'TARGET_NOT_EDITABLE'};"
                         "const cur=isNative?Boolean(e.checked):e.getAttribute('aria-checked')==='true';"
+                        "let __ffSubmitVia=null;"
                         "if(cur){" + dom_click_js + "}"
                         "const after=isNative?Boolean(e.checked):e.getAttribute('aria-checked')==='true';"
                         "if(after)return {error:'ACTION_NO_EFFECT',attempted:true};"
