@@ -340,7 +340,7 @@ class DesktopModes:
         grant = self.store.provision(signed_approval=args["signed_approval"]) if "signed_approval" in args else args.get("authorization_id")
         return self.store.consume(grant, agent=args.get("agent_id"), task=args.get("task_id"), request=invocation(op, args))
 
-    def _read(self):
+    def _read_snapshot(self):
         if not self.path.exists():
             return {"generation": 0, "grants": []}
         raw = json.loads(self.path.read_text(encoding="utf-8"))
@@ -349,6 +349,10 @@ class DesktopModes:
             if raw.get("mode") == "dedicated":
                 grants = [{key: raw[key] for key in ("agent_id", "task_id", "targets", "expires", "generation")}]
             raw = {"generation": raw.get("generation", 0), "grants": grants}
+        return raw
+
+    def _read(self):
+        raw = self._read_snapshot()
         try:
             self._require_running()
         except AuthorityError:
@@ -501,14 +505,26 @@ class DesktopModes:
         from cua_global_resources import _StateLock
         with _StateLock(self.lock_path):
             grant = self._check_grant(self._read(), args)
-            try:
-                fingerprint = self.target_fingerprint(hwnd)
-            except Exception:
-                fingerprint = None
-            if fingerprint is None or fingerprint not in grant["targets"]:
-                raise AuthorityError("DESKTOP_TARGET_OUTSIDE_SCOPE")
+            self._check_target(grant, hwnd)
             self._require_running()
             return grant
+
+    def _check_target(self, grant, hwnd):
+        try:
+            fingerprint = self.target_fingerprint(hwnd)
+        except Exception:
+            fingerprint = None
+        if fingerprint is None or fingerprint not in grant["targets"]:
+            raise AuthorityError("DESKTOP_TARGET_OUTSIDE_SCOPE")
+
+    def recheck_action_scope(self, args, hwnd):
+        """Check the atomically replaced grant without waiting on lock or running cleanup."""
+        check_desktop_action()
+        grant = self._check_grant(self._read_snapshot(), args)
+        if grant["expires"] <= time.time():
+            raise AuthorityError("DESKTOP_MODE_EXPIRED")
+        self._check_target(grant, hwnd)
+        self._require_running()
 
     @contextmanager
     def action(self, args, hwnd):

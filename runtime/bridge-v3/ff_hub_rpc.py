@@ -30,6 +30,7 @@ class HubGatewayError(RuntimeError):
 
 
 _LOCAL_ONLY_HUB_OPS = frozenset({
+    "owner_chrome_flash_probe",
     "hub_cdp_handover_export",
     "hub_cdp_handover_adopt",
     "hub_cdp_handover_commit",
