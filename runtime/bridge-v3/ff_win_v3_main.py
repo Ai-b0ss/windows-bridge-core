@@ -317,6 +317,76 @@ def _note_scope_failure(exc: Exception, args: dict[str, Any]) -> None:
             command=str(args.get("command") or args.get("tool") or ""))
 
 
+def _chrome_flash_autofill(args: dict[str, Any]) -> dict[str, Any]:
+    from cua_chrome_flash import (
+        ChromeFlashWindows, FlashError, flash, parse_request, require_interactive,
+    )
+    from cua_input_windows import WindowsEventSourceUnavailable
+    from cua_physical_runtime import PhysicalRuntimeError
+    from cua_physical_input_windows import MarkedWindowsInputSink
+    from ff_hub import HubClient, HubError
+    from uuid import uuid4
+
+    invoked = False
+    scope_args = {**args, "command": "chrome_flash_autofill"}
+    try:
+        warn_ms = parse_request(args)
+        hwnd = args["target_hwnd"]
+        require_interactive()
+        _owner_stop_check()
+        _DESKTOP_MODES.check_scope(args, hwnd)
+        with _physical_lease(args, [INPUT, window_resource(hwnd)]), _DESKTOP_MODES.action(args, hwnd):
+            require_interactive()
+            runtime = _CUA_CONTROL_PLANE._physical_runtime()
+            runtime.start()
+            win = ChromeFlashWindows()
+            sink = MarkedWindowsInputSink(runtime.event_source, uuid4().hex, api=runtime.send_api_factory())
+
+            def guard():
+                _DESKTOP_MODES.recheck_action_scope(args, hwnd)
+                if not runtime.event_source.running:
+                    raise FlashError("CHROME_FLASH_OWNER_ACTIVITY_UNAVAILABLE")
+
+            def probe(pid, target_id, *, active):
+                client = HubClient(_HUB_GATEWAY.state_dir, timeout=0.11 if active else 0.6)
+                try:
+                    return client.call("owner_chrome_flash_probe", {
+                        "target_id": target_id, "host": args["host"], "pid": pid, "active": active,
+                    })
+                except HubError as exc:
+                    raise FlashError(exc.code) from exc
+
+            def send(kind, x, y):
+                nonlocal invoked
+                invoked = True
+                sink({"kind": kind, "x": x, "y": y, "down_flags": 2, "up_flags": 4})
+
+            def notice():
+                return _OWNER_NOTICE.action(args["agent_id"], args["task_id"], args["mode_generation"])
+
+            try:
+                return flash(args, warn_ms, win=win, probe=probe, check=guard,
+                             owner_check=_OWNER_ACTIVITY.check, send=send, notify=notice,
+                             input_epoch=lambda: runtime.arbiter.last_owner_input_ns)
+            finally:
+                if invoked:
+                    _OWNER_ACTIVITY.agent_input_done()
+    except OwnerActive as exc:
+        raise core.RPCError("OWNER_ACTIVE", details={"idle_ms": exc.idle_ms, "retry_safe": True}) from exc
+    except AuthorityError as exc:
+        if str(exc) == "OWNER_STOPPED" and _OWNER_NOTICE.stop_requested():
+            _DESKTOP_MODES.revoke_all()
+        _note_scope_failure(exc, scope_args)
+        raise core.RPCError(str(exc), details={"retry_safe": False}) from exc
+    except FlashError as exc:
+        if str(exc) == "OWNER_STOPPED" and _OWNER_NOTICE.stop_requested():
+            _DESKTOP_MODES.revoke_all()
+        _note_scope_failure(exc, scope_args)
+        raise core.RPCError(str(exc), details=exc.details) from exc
+    except (PhysicalRuntimeError, WindowsEventSourceUnavailable) as exc:
+        raise core.RPCError(exc.code, details={"retry_safe": False}) from exc
+
+
 def _windows_mcp_physical(args: dict[str, Any], invoke) -> dict[str, Any]:
     """Windows-MCP click/type/scroll: only on a window inside THIS agent's own grant.
 
@@ -635,6 +705,7 @@ def _install_gui_guards() -> None:
         core.OPS["focus_window"] = guarded_focus
 
     core.OPS["gui_action_sequence"] = _gui_action_sequence
+    core.OPS["chrome_flash_autofill"] = _chrome_flash_autofill
     core.OPS["computer_use"] = _computer_use
 
     from cua_agent_workflows import agent_workflows as _agent_workflows
@@ -803,6 +874,7 @@ def _install_durable_requests() -> None:
     supported = frozenset({
         "ping", "write_file", "copy_path", "move_file", "delete_path",
         "create_directory", "computer_use", "start_process", "run_code", "restricted_run_code",
+        "chrome_flash_autofill",
     })
     def durable_call(args: dict[str, Any]) -> dict[str, Any]:
         op, payload = args.get("op"), args.get("args", {})

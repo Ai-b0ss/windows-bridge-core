@@ -277,6 +277,15 @@ def verify_rpc(port: int,secret: str,root: Path | None = None):
            "UNTRUSTED_FOREGROUND_CLAIM_NOT_REJECTED")
     checks.append("untrusted_foreground_denial")
 
+    flash_denied=rpc(port,secret,"chrome_flash_autofill",{
+        "agent_id":"ci-agent","task_id":"ci-chrome-flash","mode_generation":1,
+        "target_hwnd":1234,"host":"login.example.test","click":[10,20],
+    },"ci-chrome-flash")
+    verify(flash_denied.get("ok") is False and flash_denied.get("error_code") in {
+        "INTERACTIVE_FOREGROUND_DISABLED","CHROME_FLASH_DESKTOP_UNAVAILABLE",
+    },"CHROME_FLASH_DID_NOT_FAIL_CLOSED")
+    checks.append("chrome_flash_requires_interactive_desktop_and_exact_owner_grant")
+
     filename_sha=hashlib.sha256(TRACKED.read_bytes()).hexdigest()
     # Explicit agent/task identity is mandatory for normal process sessions.
     unscoped=rpc(port,secret,"start_process",{

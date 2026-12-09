@@ -2519,6 +2519,17 @@ class Hub:
             raise HubError("OP_UNSUPPORTED", "unknown operation; read `capabilities`", op=op)
         if not isinstance(args, dict):
             raise HubError("ARGS_INVALID")
+        if op == "owner_chrome_flash_probe":
+            # The browser-only connector never acquires foreground authority.
+            if check_access is not None or verified_gateway_principal is not None:
+                raise HubError("ENTRY_SCOPE_DENIED", execution_started=False)
+            if set(args) != {"target_id", "host", "pid", "active"}:
+                raise HubError("CHROME_FLASH_PROBE_INVALID")
+            try:
+                return self.owner_chrome_secondary.flash_probe(**args)
+            except OwnerChromeSecondaryError as exc:
+                # Return a fixed error code only. CDP may include page data in diagnostics.
+                raise HubError(exc.code) from None
         if op in {"capabilities", "hub_status", "hub_shutdown_idle", "hub_cdp_handover_export", "hub_cdp_handover_commit",
                   "hub_cdp_handover_abort", "route_plan", "request_status", "session_status", "session_heartbeat",
                   "resource_list", "permission_check", "permission_describe", "secret_list", "audit_read", "app_discover"}:

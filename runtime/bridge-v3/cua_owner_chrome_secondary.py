@@ -1519,7 +1519,7 @@ class OwnerChromeHiddenSecondaryManager:
                 self._cdp.reset()
             raise
         merged = {**checked_info, **ctx_info, "profile_dir_name": profile_dir_name}
-        self._verified_info = merged
+        self._verified_info = {**merged, "cdp_generation": self._cdp.generation}
         if merged.get("approval_gated"):
             # Only after browser identity and owner profile are verified.
             self._cdp.start_keepalive()
@@ -1668,6 +1668,101 @@ class OwnerChromeHiddenSecondaryManager:
                 "cdp_handover_supported": os.name == "nt",
                 **self._cdp.keepalive_status(),
             }
+
+    def flash_probe(self, *, target_id: str | None, host: str, pid: int, active: bool) -> dict[str, Any]:
+        """Local Bridge-only probe on the existing approved browser connection."""
+        from cua_chrome_flash import HOST, TARGET_ID
+
+        if ((target_id is not None or active) and
+                (not isinstance(target_id, str) or not TARGET_ID.fullmatch(target_id))
+                or not isinstance(host, str) or not HOST.fullmatch(host)
+                or type(pid) is not int or pid <= 0 or type(active) is not bool):
+            raise OwnerChromeSecondaryError("CHROME_FLASH_PROBE_INVALID")
+        # A long hidden-tab call or keepalive must not strand the foreground
+        # window. The Bridge also puts a hard deadline on its local HTTP call.
+        if not self._lock.acquire(blocking=False):
+            raise OwnerChromeSecondaryError("CHROME_FLASH_CDP_BUSY")
+        try:
+            if not self._cdp._lock.acquire(blocking=False):
+                raise OwnerChromeSecondaryError("CHROME_FLASH_CDP_BUSY")
+            try:
+                verified = self._verified_info or {}
+                context = verified.get("default_browser_context_id")
+                if (not self._cdp.connected() or not context or verified.get("pid") != pid
+                        or verified.get("cdp_generation") != self._cdp.generation):
+                    raise OwnerChromeSecondaryError("CHROME_FLASH_CDP_NOT_VERIFIED")
+                return self._flash_probe_tab(target_id, host, context, active)
+            finally:
+                self._cdp._lock.release()
+        finally:
+            self._lock.release()
+
+    def _flash_probe_tab(self, target_id, host, context, active):
+        def call(method, params, session_id=None):
+            return self._cdp.send(method, params, session_id=session_id,
+                                  timeout=0.5, preserve_on_timeout=True)
+
+        def same_origin(info):
+            try:
+                url = urllib.parse.urlsplit(info.get("url") or "")
+            except ValueError:
+                return False
+            return url.scheme == "https" and url.netloc in {host, f"{host}:443"}
+
+        def has_window(candidate_id):
+            try:
+                window_id = call("Browser.getWindowForTarget", {"targetId": candidate_id}).get("windowId")
+            except OwnerChromeSecondaryError as exc:
+                if exc.code != "OWNER_CHROME_CDP_REJECTED":
+                    raise
+                return False
+            return type(window_id) is int
+
+        if target_id is None:
+            pages = call("Target.getTargets", {}).get("targetInfos") or []
+            candidates = [info["targetId"] for info in pages
+                          if info.get("type") == "page" and info.get("browserContextId") == context and same_origin(info)]
+            if len(candidates) > 8:
+                raise OwnerChromeSecondaryError("CHROME_FLASH_TARGET_AMBIGUOUS")
+            eligible = [candidate for candidate in candidates if has_window(candidate)]
+            if len(eligible) != 1:
+                raise OwnerChromeSecondaryError("CHROME_FLASH_TARGET_AMBIGUOUS" if eligible
+                                                else "CHROME_FLASH_TARGET_WINDOWLESS")
+            return {"target_id": eligible[0]}
+
+        params = {"targetId": target_id}
+        info = call("Target.getTargetInfo", params).get("targetInfo") or {}
+        if info.get("browserContextId") != context:
+            raise OwnerChromeSecondaryError("CHROME_FLASH_TARGET_NOT_IN_VERIFIED_PROFILE")
+        if not same_origin(info):
+            raise OwnerChromeSecondaryError("CHROME_FLASH_TARGET_HOST_CHANGED")
+        if not has_window(target_id):
+            raise OwnerChromeSecondaryError("CHROME_FLASH_TARGET_WINDOWLESS")
+        if info.get("type") != "page":
+            raise OwnerChromeSecondaryError("CHROME_FLASH_TARGET_NOT_PAGE")
+        if not active:
+            return {"target_id": target_id}
+
+        session_id = call("Target.attachToTarget", {**params, "flatten": True})["sessionId"]
+        try:
+            frame = call("Page.getFrameTree", {}, session_id)["frameTree"]["frame"]
+            world = call("Page.createIsolatedWorld", {"frameId": frame["id"]}, session_id)
+            result = call("Runtime.evaluate", {
+                "contextId": world["executionContextId"],
+                "expression": """({
+                    expectedOrigin: location.origin === %s,
+                    active: document.visibilityState === 'visible' && document.hasFocus(),
+                    passwordAutofilled: !!document.querySelector('input[type=password]:autofill')
+                })""" % json.dumps(f"https://{host}"),
+                "returnByValue": True,
+            }, session_id).get("result", {}).get("value")
+            if not isinstance(result, dict) or result.get("expectedOrigin") is not True:
+                raise OwnerChromeSecondaryError("CHROME_FLASH_TARGET_HOST_CHANGED")
+            if result.get("active") is not True:
+                raise OwnerChromeSecondaryError("CHROME_FLASH_TAB_NOT_ACTIVE")
+            return {"password_autofilled": result.get("passwordAutofilled") is True}
+        finally:
+            call("Target.detachFromTarget", {"sessionId": session_id})
 
     def export_approved_cdp_socket(self, *, target_pid: int, target_create_time: int | None = None) -> dict[str, Any]:
         """Duplicate an ALREADY-APPROVED loopback CDP socket for a verified local target PID (Windows only).
@@ -1841,7 +1936,7 @@ class OwnerChromeHiddenSecondaryManager:
                 self._cdp.reset()
                 raise
             merged = {**checked_info, **ctx_info, "profile_dir_name": target_profile}
-            self._verified_info = merged
+            self._verified_info = {**merged, "cdp_generation": self._cdp.generation}
             self.profile_dir_name = target_profile
             if merged.get("approval_gated"):
                 self._cdp.start_keepalive()
