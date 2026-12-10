@@ -1,4 +1,4 @@
-import { READ_ANNOTATIONS, WRITE_ANNOTATIONS } from "./bridge-tool-policy";
+import { READ_ANNOTATIONS, WRITE_ANNOTATIONS, resolveCapabilitiesArgs } from "./bridge-tool-policy";
 import { DurableObject } from "cloudflare:workers";
 import OAuthProvider, { type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { createMcpHandler } from "agents/mcp/server";
@@ -15,6 +15,7 @@ type Env = {
   OAUTH_PROVIDER: OAuthHelpers;
   DEVICE_TOKEN: string;
   MCP_TOKEN: string;
+  FF_MCP_PROFILE?: string;
 };
 
 type Pending = {
@@ -378,16 +379,23 @@ function makeMcp(env: Env) {
   server.registerTool(
     "bridge_capabilities",
     {
-      description: "Return the live capabilities and operations exposed by the existing FF Windows Bridge v3 runtime.",
+      description: "Return the live capabilities and operations exposed by the existing FF Windows Bridge runtime. Pass profile='thin' for the compact FreeHand v4 kernel manifest (10 core ops + ff_sdk metadata).",
+      inputSchema: {
+        profile: z.enum(["full", "thin"]).optional(),
+        target_device: z.string().optional(),
+      },
       annotations: { ...READ_ANNOTATIONS, openWorldHint: false },
     },
-    async () => resultOrError(() => hub(env).bridgeRpc("capabilities", {})),
+    async ({ profile, target_device }) =>
+      resultOrError(() =>
+        hub(env).bridgeRpc("capabilities", resolveCapabilitiesArgs(profile, env.FF_MCP_PROFILE), target_device)
+      ),
   );
 
   server.registerTool(
     "bridge_call",
     {
-      description: "Execute a selected FF Windows Bridge v3 operation on the specified computer. op is the exact operation name; args contains its operation-specific parameters. Defaults to <YOUR_WINDOWS_HOSTNAME>; target_device specifies another device explicitly. Existing operation checks remain in effect.",
+      description: "Execute a selected FF Windows Bridge v3 operation on the specified computer. op is the exact operation name; args contains its operation-specific parameters. For multi-step local workflows, prefer op='run_code' with `from ff_sdk import ff`. Defaults to <YOUR_WINDOWS_HOSTNAME>; target_device specifies another device explicitly. Existing operation checks remain in effect.",
       inputSchema: {
         op: z.string().min(1),
         args: z.record(z.string(), z.unknown()).optional(),

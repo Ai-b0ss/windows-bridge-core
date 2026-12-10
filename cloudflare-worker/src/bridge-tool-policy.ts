@@ -50,3 +50,18 @@ export async function runOrderedBatch(
     completed: results.filter(r => r.status === "completed").length,
     results };
 }
+
+export const VALID_CAPABILITIES_PROFILES = ["full", "thin"] as const;
+export type CapabilitiesProfile = (typeof VALID_CAPABILITIES_PROFILES)[number];
+
+export function resolveCapabilitiesArgs(
+  profile?: string,
+  envProfile?: string,
+): Record<string, unknown> {
+  const raw = (profile ?? envProfile ?? "").trim().toLowerCase();
+  if (!raw) return {};
+  if (raw !== "full" && raw !== "thin") {
+    throw new Error("PROFILE_INVALID: expected 'full' or 'thin'");
+  }
+  return { profile: raw };
+}
