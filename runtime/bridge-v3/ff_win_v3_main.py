@@ -840,7 +840,11 @@ def _install_gui_guards() -> None:
         features["trusted_shell_sessions_unrestricted"] = True
         features["shell_session_scope"] = "agent_id/task_id"
         result["operations"] = sorted(core.OPS)
-        return result
+        from ff_mcp_profiles import apply_capabilities_profile
+        try:
+            return apply_capabilities_profile(result, args=args, all_ops=core.OPS)
+        except ValueError as exc:
+            raise core.RPCError(str(exc), details={"supported_profiles": ["full", "thin"]}) from exc
 
     core.OPS["capabilities"] = capabilities
     core.OPS["drain"] = _drain_without_owned_hidden_sessions
