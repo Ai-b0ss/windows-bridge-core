@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_BRIDGE_PORT = 39073
+FALLBACK_BRIDGE_PORTS = (39073, 39075)
 
 
 class FFBridgeError(RuntimeError):
@@ -55,11 +56,15 @@ class FFBridgeCore:
         timeout: float = 30.0,
         device: str | None = None,
     ) -> None:
+        self._host = host
         env_url = os.environ.get("FF_BRIDGE_URL")
+        self._explicit_endpoint = (port is not None) or bool(os.environ.get("FF_BRIDGE_PORT")) or bool(env_url)
         if env_url and port is None:
             self.base_url = env_url.rstrip("/")
+            self._port = None
         else:
             p = port or int(os.environ.get("FF_BRIDGE_PORT", DEFAULT_BRIDGE_PORT))
+            self._port = p
             self.base_url = f"http://{host}:{p}"
         self._secret = secret or os.environ.get("FF_BRIDGE_SECRET")
         self.secret_path = Path(secret_path) if secret_path else _default_secret_path()
@@ -97,32 +102,46 @@ class FFBridgeCore:
             "args": args if args is not None else {},
         }
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.base_url}/rpc",
-            data=raw,
-            method="POST",
-            headers={
-                "X-FF3-Key": self._auth_key,
-                "Content-Type": "application/json; charset=utf-8",
-            },
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8-sig"))
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
+        candidate_urls = [self.base_url]
+        if not self._explicit_endpoint:
+            for alt_port in FALLBACK_BRIDGE_PORTS:
+                alt_url = f"http://{self._host}:{alt_port}"
+                if alt_url not in candidate_urls:
+                    candidate_urls.append(alt_url)
+
+        last_url_exc: urllib.error.URLError | None = None
+        for idx, base_url in enumerate(candidate_urls):
+            req = urllib.request.Request(
+                f"{base_url}/rpc",
+                data=raw,
+                method="POST",
+                headers={
+                    "X-FF3-Key": self._auth_key,
+                    "Content-Type": "application/json; charset=utf-8",
+                },
+            )
             try:
-                parsed = json.loads(body)
-                err = parsed.get("error") or {}
-                code = err.get("code") if isinstance(err, dict) else f"HTTP_{exc.code}"
-                msg = err.get("message") if isinstance(err, dict) else str(err or body[:500])
-                raise FFBridgeError(str(code or f"HTTP_{exc.code}"), str(msg), parsed, status=exc.code) from None
-            except FFBridgeError:
-                raise
-            except Exception:
-                raise FFBridgeError(f"HTTP_{exc.code}", body[:500], {"raw": body[:500]}, status=exc.code) from None
-        except urllib.error.URLError as exc:
-            raise FFBridgeError("BRIDGE_UNREACHABLE", str(exc.reason)) from None
+                with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+                    if base_url != self.base_url:
+                        self.base_url = base_url
+                    return json.loads(resp.read().decode("utf-8-sig"))
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", errors="replace")
+                try:
+                    parsed = json.loads(body)
+                    err = parsed.get("error") or {}
+                    code = err.get("code") if isinstance(err, dict) else f"HTTP_{exc.code}"
+                    msg = err.get("message") if isinstance(err, dict) else str(err or body[:500])
+                    raise FFBridgeError(str(code or f"HTTP_{exc.code}"), str(msg), parsed, status=exc.code) from None
+                except FFBridgeError:
+                    raise
+                except Exception:
+                    raise FFBridgeError(f"HTTP_{exc.code}", body[:500], {"raw": body[:500]}, status=exc.code) from None
+            except urllib.error.URLError as exc:
+                last_url_exc = exc
+                if idx + 1 < len(candidate_urls):
+                    continue
+        raise FFBridgeError("BRIDGE_UNREACHABLE", str(last_url_exc.reason if last_url_exc else "unreachable")) from None
 
     def rpc(
         self,

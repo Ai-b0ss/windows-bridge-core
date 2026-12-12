@@ -721,5 +721,12 @@ class HubStore:
                                         (now - JOURNAL_KEEP_SECONDS,)).rowcount
             top = self._db.execute("SELECT MAX(id) FROM audit").fetchone()[0] or 0
             audit = self._db.execute("DELETE FROM audit WHERE id<=?", (top - AUDIT_KEEP_ROWS,)).rowcount
+            auto_vac = self._db.execute("PRAGMA auto_vacuum").fetchone()[0]
+            freelist = self._db.execute("PRAGMA freelist_count").fetchone()[0]
+            if auto_vac == 2 and freelist > 0:
+                self._db.execute("PRAGMA incremental_vacuum(8192)")
+            elif freelist > 16384:
+                self._db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                self._db.execute("VACUUM")
             self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         return {"journal_rows_removed": journal, "resource_rows_removed": released, "audit_rows_removed": audit}

@@ -338,12 +338,10 @@ class Policy:
             if grant.get("expires_at") is not None and grant["expires_at"] <= now:
                 near = "GRANT_EXPIRED"
                 continue
-            agents = grant.get("agents")
-            if not isinstance(agents, list) or not agents or ("*" not in agents and agent_id not in agents):
-                near = "GRANT_FOR_OTHER_AGENT"
-                continue
             # Every supplied constraint is binding, including optional constraints on
             # classes that do not require a particular scope at grant creation.
+            # Check target constraints before agent matching so unrelated grants
+            # (e.g., charmap.exe) do not misreport GRANT_FOR_OTHER_AGENT for other targets.
             if grant.get("paths") or "paths" in required:
                 path = target.get("path")
                 roots = [item for item in grant.get("paths", []) if isinstance(item, str) and os.path.isabs(item)]
@@ -377,6 +375,10 @@ class Policy:
                 if target.get("secret") not in grant.get("secrets", []):
                     near = "SECRET_NOT_GRANTED"
                     continue
+            agents = grant.get("agents")
+            if not isinstance(agents, list) or not agents or ("*" not in agents and agent_id not in agents):
+                near = "GRANT_FOR_OTHER_AGENT"
+                continue
             return {"decision": "allow", "risk_class": risk_class, "reason": "STANDING_GRANT",
                     "grant_id": grant["grant_id"], "expires_at": grant.get("expires_at")}
         return {"decision": "needs_owner", "risk_class": risk_class, "reason": near, "grant_id": None,
