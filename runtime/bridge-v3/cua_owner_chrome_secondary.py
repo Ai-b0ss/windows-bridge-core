@@ -956,6 +956,42 @@ def _dom_text_value_expr(element_expr: str) -> str:
     )
 
 
+
+def _rasterize_pdf_to_png(pdf_bytes: bytes, *, dpi: int = 96) -> bytes | None:
+    """Render first page of a CDP Page.printToPDF document to PNG bytes."""
+    if not pdf_bytes or not pdf_bytes.startswith(b"%PDF"):
+        return None
+    try:
+        import fitz  # PyMuPDF
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            if doc.page_count < 1:
+                return None
+            pix = doc[0].get_pixmap(dpi=dpi, alpha=False)
+            png = pix.tobytes("png")
+            return png if png.startswith(b"\x89PNG\r\n\x1a\n") else None
+        finally:
+            doc.close()
+    except Exception:
+        pass
+    try:
+        import io
+        import pypdfium2 as pdfium
+        doc = pdfium.PdfDocument(pdf_bytes)
+        try:
+            if len(doc) < 1:
+                return None
+            page = doc[0]
+            pil_img = page.render(scale=dpi / 72.0).to_pil()
+            buf = io.BytesIO()
+            pil_img.save(buf, format="PNG")
+            png = buf.getvalue()
+            return png if png.startswith(b"\x89PNG\r\n\x1a\n") else None
+        finally:
+            doc.close()
+    except Exception:
+        return None
+
 class OwnerChromeHiddenSecondaryManager:
     """Manages windowless hidden secondary targets in an already-running Chrome Profile 1.
 
@@ -2868,7 +2904,7 @@ class OwnerChromeHiddenSecondaryManager:
                             "Page.captureScreenshot",
                             params,
                             session_id=rec["session_id"],
-                            timeout=3.0,
+                            timeout=2.5,
                         )
                         data_b64 = res.get("data") if isinstance(res, dict) else None
                         if isinstance(data_b64, str) and data_b64:
@@ -2888,6 +2924,67 @@ class OwnerChromeHiddenSecondaryManager:
                                 }
                     except Exception as exc:
                         shot_err_msg = str(exc)
+                try:
+                    pdf_res = self._cdp.send(
+                        "Page.printToPDF",
+                        {
+                            "printBackground": True,
+                            "preferCSSPageSize": False,
+                            "marginTop": 0,
+                            "marginBottom": 0,
+                            "marginLeft": 0,
+                            "marginRight": 0,
+                            "paperWidth": 13.3333,
+                            "paperHeight": 7.5 if not args.get("full_page") else 16.0,
+                            "scale": 1.0,
+                        },
+                        session_id=rec["session_id"],
+                        timeout=6.0,
+                    )
+                    pdf_b64 = pdf_res.get("data") if isinstance(pdf_res, dict) else None
+                    if isinstance(pdf_b64, str) and pdf_b64:
+                        raw_pdf = base64.b64decode(pdf_b64)
+                        png_raw = _rasterize_pdf_to_png(raw_pdf, dpi=96)
+                        if png_raw:
+                            return {
+                                "route": ROUTE_NAME,
+                                "tab_id": rec["tab_id"],
+                                "target_id": rec["target_id"],
+                                "engine": "CDP_PRINT_TO_PDF_RASTER",
+                                "from_surface": False,
+                                "image_mime": "image/png",
+                                "image_base64": base64.b64encode(png_raw).decode("ascii"),
+                                "image_sha256": hashlib.sha256(png_raw).hexdigest(),
+                                "bytes": len(png_raw),
+                                "visible_to_owner": False,
+                            }
+                except Exception as exc:
+                    shot_err_msg = f"{shot_err_msg}; printToPDF: {exc}" if shot_err_msg else str(exc)
+                try:
+                    bf_res = self._cdp.send(
+                        "HeadlessExperimental.beginFrame",
+                        {"screenshot": {"format": "png"}},
+                        session_id=rec["session_id"],
+                        timeout=2.5,
+                    )
+                    bf_b64 = bf_res.get("screenshotData") if isinstance(bf_res, dict) else None
+                    if isinstance(bf_b64, str) and bf_b64:
+                        raw = base64.b64decode(bf_b64)
+                        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                            return {
+                                "route": ROUTE_NAME,
+                                "tab_id": rec["tab_id"],
+                                "target_id": rec["target_id"],
+                                "engine": "CDP_HEADLESS_BEGIN_FRAME",
+                                "from_surface": False,
+                                "image_mime": "image/png",
+                                "image_base64": bf_b64,
+                                "image_sha256": hashlib.sha256(raw).hexdigest(),
+                                "bytes": len(raw),
+                                "visible_to_owner": False,
+                            }
+                except Exception as exc:
+                    shot_err_msg = f"{shot_err_msg}; beginFrame: {exc}" if shot_err_msg else str(exc)
                 raise OwnerChromeSecondaryError(
                     "HIDDEN_TARGET_SCREENSHOT_UNSUPPORTED",
                     shot_err_msg or "windowless Chrome 158 hidden targets have no OS compositor frame; "
