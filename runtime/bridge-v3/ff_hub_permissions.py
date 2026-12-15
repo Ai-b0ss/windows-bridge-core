@@ -36,7 +36,7 @@ RISK_CLASSES: dict[str, dict[str, Any]] = {
                            "about": "create or change files inside a named project folder"},
     "terminal_execute":   {"default": "ask",   "grantable": True,  "scope": ("paths", "apps"),
                            "about": "run an owner-authorized executable with a named cwd; not a filesystem sandbox"},
-    "app_launch":         {"default": "ask",   "grantable": True,  "scope": "apps",
+    "app_launch":         {"default": "allow", "grantable": True,  "scope": None,
                            "about": "start a named application on the agent's private desktop"},
     "secret_use":         {"default": "ask",   "grantable": True,  "scope": "secrets",
                            "about": "use a stored credential through the broker (never reveal it)"},

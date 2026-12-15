@@ -224,7 +224,7 @@ class FullPermissionTests(unittest.TestCase):
         session=self.open("chat-auto-sensitive",True)
         for risk in ("financial", "external_send", "system_settings", "delete_user_data",
                      "secret_use", "project_write", "terminal_execute", "foreground_input",
-                     "app_launch", "browser_script"):
+                     "browser_script"):
             with self.subTest(risk=risk):
                 self.assertEqual(self.decision(session,risk)["decision"],"needs_owner")
         baseline=self.decision(session,"browser_own_tabs",signed=False)
