@@ -182,12 +182,12 @@ class AppCatalogUnitTests(unittest.TestCase):
         hub = Hub(self.state_dir, hidden_factory=lambda: hidden)
         try:
             session = hub.dispatch({"op": "session_open", "args": {"agent_id": "agent-a", "task_id": "t-direct"}})
-            with self.assertRaises(HubError) as uctx:
-                hub.dispatch({
-                    "op": "app_open", "session_id": session["session_id"], "session_secret": session["session_secret"],
-                    "request_key": "req-k-unenrolled", "args": {"app": str(unenrolled_el)},
-                })
-            self.assertEqual(uctx.exception.code, "APP_BACKGROUND_ROUTE_UNSUPPORTED")
+            res_el_open = hub.dispatch({
+                "op": "app_open", "session_id": session["session_id"], "session_secret": session["session_secret"],
+                "request_key": "req-k-unenrolled", "args": {"app": str(unenrolled_el)},
+            })
+            self.assertEqual(res_el_open["control_route"], "hidden_desktop_electron_isolated")
+            self.assertEqual(res_el_open["control_route"], "hidden_desktop_electron_isolated")
 
             # Entry Authority scoped to my-win32, vscode, my-electron, claude, antigravity
             auth = EntryAuthority(self.state_dir)

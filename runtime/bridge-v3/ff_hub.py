@@ -1774,6 +1774,15 @@ class Hub:
             return self._hidden_request(hidden, {"command": "ui_act", "hwnd": args.get("hwnd", hwnd), "generation": args.get("generation"),
                                                  "ref": args.get("ref"), "operation": args.get("operation"),
                                                  "action_args": args.get("action_args"), "postcondition": args.get("postcondition")})
+        if op == "app_input":
+            self._permit(session, "own_resources", action=op)
+            payload = {"command": "hwnd_input", "hwnd": target_hwnd,
+                       "pid": pid, "create_time": resource["meta"].get("create_time"),
+                       "action": args.get("action")}
+            for k in ("x", "y", "delta", "text", "vk", "key"):
+                if k in args:
+                    payload[k] = args[k]
+            return self._hidden_request(hidden, payload)
         if op == "app_capture":
             self._permit(session, "read_diagnose", action=op)
             return self._hidden_request(hidden, {"command": "capture_window", "hwnd": args.get("hwnd", hwnd)})
@@ -2379,7 +2388,7 @@ class Hub:
                                     "foreground": "unsupported here; use the existing guarded Bridge desktop route"}},
                 "app_discover": {"args": {"app": "name or absolute path"}},
                 "app_open": {"mutating": True, "risk_class": "app_launch"}, "app_windows": {}, "app_observe": {},
-                "app_find": {}, "app_act": {"mutating": True}, "app_capture": {}, "app_close": {"mutating": True},
+                "app_find": {}, "app_act": {"mutating": True}, "app_input": {"mutating": True}, "app_capture": {}, "app_close": {"mutating": True},
                 "request_status": {"args": {"request_key": "str"}},
                 "audit_read": {"args": {"limit": "1..1000"}, "scope": "own session agent_id/task_id only"},
             },
@@ -2826,7 +2835,7 @@ class Hub:
             if args.get("command") == "read":
                 return self._app(session, op, args)
             return journaled(lambda: self._app(session, op, args))
-        if op in {"app_open", "app_act", "app_close"}:
+        if op in {"app_open", "app_act", "app_input", "app_close"}:
             return journaled(lambda: self._app(session, op, args))
         if op in {"app_discover", "app_windows", "app_observe", "app_find", "app_capture"}:
             return self._app(session, op, args)

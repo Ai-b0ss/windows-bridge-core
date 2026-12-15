@@ -71,15 +71,20 @@ def launch_electron_isolated(root,app,register,*,executable=None,expected_execut
     callback_type=ctypes.WINFUNCTYPE(w.BOOL,w.HWND,w.LPARAM);transport=Win32Transport()
     deadline=time.monotonic()+min(max(float(window_timeout_s),2.0),60.0)
     while time.monotonic()<deadline and proc.poll() is None:
-        found=[]
+        found=[];fallback=[]
         @callback_type
         def collect(hwnd,_):
             pid=w.DWORD();u.GetWindowThreadProcessId(hwnd,ctypes.byref(pid))
             if pid.value==proc.pid and u.IsWindowVisible(hwnd) and not u.GetWindow(hwnd,4):
                 info=transport.window_info(int(hwnd))
-                if info.get('class_name')=='Chrome_WidgetWin_1':found.append(info)
+                g=info.get('geometry') or {}
+                w_,h_=max(0,g.get('right',0)-g.get('left',0)),max(0,g.get('bottom',0)-g.get('top',0))
+                if w_>=200 and h_>=150:
+                    if info.get('class_name')=='Chrome_WidgetWin_1':found.append(info)
+                    else:fallback.append(info)
             return True
         u.EnumWindows(collect,0)
+        found = found or fallback
         if found:
             best=max(found,key=lambda info:max(0,(info.get('geometry') or {}).get('right',0)-(info.get('geometry') or {}).get('left',0))*max(0,(info.get('geometry') or {}).get('bottom',0)-(info.get('geometry') or {}).get('top',0)))
             return {'proc':proc,'window':best,'executable':str(exe),'profile_path':str(profile)}

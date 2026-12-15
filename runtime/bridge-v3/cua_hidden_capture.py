@@ -107,7 +107,7 @@ class Win32PrintWindow:
             if not previous or previous==ctypes.c_void_p(-1).value:
                 raise HiddenCaptureError("HIDDEN_CAPTURE_SELECT_FAILED")
             selected=True
-            if not self.u.PrintWindow(hwnd,memory,0) and not self.u.PrintWindow(hwnd,memory,2):
+            if not self.u.PrintWindow(hwnd,memory,2) and not self.u.PrintWindow(hwnd,memory,0):
                 raise HiddenCaptureError("HIDDEN_CAPTURE_RENDER_FAILED")
             self.g.SelectObject(memory,previous);selected=False
             info=ctypes.create_string_buffer(struct.pack("<IiiHHIIiiII",40,width,-height,1,32,0,width*height*4,0,0,0,0)+bytes(16))

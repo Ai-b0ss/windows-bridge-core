@@ -390,6 +390,121 @@ def handle(args):
             except Exception:pass
             apps.pop(p.pid,None);app_tokens.pop(p.pid,None)
             raise
+    if command=="hwnd_input":
+        # Pure Win32 window-message input (PostMessageW) on this private desktop.
+        # Never calls SendInput or SwitchDesktop and never touches the owner's input desktop.
+        target=verify_owned_hwnd(args.get("hwnd"),expected_pid=args.get("pid"),expected_create_time=args.get("create_time"))
+        root_hwnd=target["hwnd"]
+        action=args.get("action")
+        if action not in {"click","double_click","right_click","move","scroll","type","key"}:
+            raise HiddenLaunchError("HIDDEN_INPUT_ACTION_INVALID",{"action":action,"retry_safe":False})
+        U.PostMessageW.argtypes=[w.HWND,w.UINT,w.WPARAM,w.LPARAM];U.PostMessageW.restype=w.BOOL
+        U.ChildWindowFromPointEx.argtypes=[w.HWND,w.POINT,w.UINT];U.ChildWindowFromPointEx.restype=w.HWND
+        U.MapWindowPoints.argtypes=[w.HWND,w.HWND,ctypes.POINTER(w.POINT),w.UINT];U.MapWindowPoints.restype=ctypes.c_int
+        U.GetClassNameW.argtypes=[w.HWND,w.LPWSTR,ctypes.c_int];U.GetClassNameW.restype=ctypes.c_int
+        U.IsChild.argtypes=[w.HWND,w.HWND];U.IsChild.restype=w.BOOL
+        U.SendMessageTimeoutW.argtypes=[w.HWND,w.UINT,w.WPARAM,w.LPARAM,w.UINT,w.UINT,ctypes.POINTER(ctypes.c_size_t)]
+        U.SendMessageTimeoutW.restype=w.LPARAM
+        def _owns_child(ch):
+            if int(ch)==root_hwnd:return True
+            if not U.IsChild(root_hwnd,ch):return False
+            cpid=w.DWORD();U.GetWindowThreadProcessId(ch,ctypes.byref(cpid))
+            return cpid.value==target["pid"]
+        def _resolve_child(parent, x, y):
+            cur=parent;pt=w.POINT(x,y)
+            for _ in range(16):
+                nxt=U.ChildWindowFromPointEx(cur,pt,0x0001|0x0002)
+                if not nxt or int(nxt)==int(cur):break
+                if not _owns_child(int(nxt)):break
+                U.MapWindowPoints(cur,nxt,ctypes.byref(pt),1)
+                cur=int(nxt)
+            return int(cur), int(pt.x), int(pt.y)
+        def _lparam(cx, cy):
+            return ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
+        if action in {"click","double_click","right_click","move","scroll"}:
+            x,y=args.get("x"),args.get("y")
+            if type(x) is not int or type(y) is not int or x<0 or y<0 or x>16384 or y>16384:
+                raise HiddenLaunchError("HIDDEN_INPUT_COORDS_INVALID",{"x":x,"y":y,"retry_safe":False})
+            dest,cx,cy=_resolve_child(root_hwnd,x,y)
+            lp=_lparam(cx,cy)
+            U.PostMessageW(dest,0x0200,0,lp) # WM_MOUSEMOVE
+            if action=="click":
+                U.PostMessageW(dest,0x0201,0x0001,lp) # WM_LBUTTONDOWN
+                U.PostMessageW(dest,0x0202,0,lp)      # WM_LBUTTONUP
+            elif action=="double_click":
+                U.PostMessageW(dest,0x0201,0x0001,lp)
+                U.PostMessageW(dest,0x0202,0,lp)
+                U.PostMessageW(dest,0x0203,0x0001,lp) # WM_LBUTTONDBLCLK
+                U.PostMessageW(dest,0x0202,0,lp)
+            elif action=="right_click":
+                U.PostMessageW(dest,0x0204,0x0002,lp) # WM_RBUTTONDOWN
+                U.PostMessageW(dest,0x0205,0,lp)      # WM_RBUTTONUP
+            elif action=="scroll":
+                delta=args.get("delta",-1)
+                if type(delta) is not int or abs(delta)>50:
+                    raise HiddenLaunchError("HIDDEN_INPUT_DELTA_INVALID",{"delta":delta,"retry_safe":False})
+                wp=((delta*120)&0xFFFF)<<16
+                U.PostMessageW(dest,0x020A,wp,lp) # WM_MOUSEWHEEL
+            return {"ok":True,"action":action,"target_hwnd":dest,"client_x":cx,"client_y":cy,
+                    "route":"HIDDEN_DESKTOP_HWND_INPUT","private_desktop":desktop,
+                    "owner_desktop_access_allowed":False,"physical_input_used":False}
+        dest=root_hwnd
+        if "x" in args and "y" in args:
+            x,y=args.get("x"),args.get("y")
+            if type(x) is not int or type(y) is not int or x<0 or y<0 or x>16384 or y>16384:
+                raise HiddenLaunchError("HIDDEN_INPUT_COORDS_INVALID",{"x":x,"y":y,"retry_safe":False})
+            dest,_,_=_resolve_child(root_hwnd,x,y)
+        else:
+            # Prefer first owned Edit/RichEdit child control for text/key delivery when no coordinates given
+            found_edit=[]
+            cb_type=ctypes.WINFUNCTYPE(w.BOOL,w.HWND,w.LPARAM)
+            @cb_type
+            def _find_edit(ch,_):
+                buf=ctypes.create_unicode_buffer(64)
+                U.GetClassNameW(ch,buf,64)
+                if buf.value.lower() in {"edit","richedit20w","richedit50w","richeditd2dpt","scintilla"}:
+                    found_edit.append(int(ch))
+                    return False
+                return True
+            U.EnumChildWindows(root_hwnd,_find_edit,0)
+            if found_edit and _owns_child(found_edit[0]):
+                dest=found_edit[0]
+        if action=="type":
+            text=args.get("text")
+            if not isinstance(text,str) or len(text)>4096:
+                raise HiddenLaunchError("HIDDEN_INPUT_TEXT_INVALID",{"retry_safe":False})
+            for ch in text:
+                if ch=="\n":
+                    U.PostMessageW(dest,0x0100,0x0D,0);U.PostMessageW(dest,0x0102,0x0D,0);U.PostMessageW(dest,0x0101,0x0D,0)
+                else:
+                    raw_u16=ch.encode("utf-16-le")
+                    for idx in range(0,len(raw_u16),2):
+                        code_unit=int.from_bytes(raw_u16[idx:idx+2],"little")
+                        _r=ctypes.c_size_t()
+                        U.SendMessageTimeoutW(dest,0x0102,code_unit,0,0x0002,2000,ctypes.byref(_r)) # WM_CHAR
+            return {"ok":True,"action":"type","chars":len(text),"target_hwnd":dest,
+                    "route":"HIDDEN_DESKTOP_HWND_INPUT","private_desktop":desktop,
+                    "owner_desktop_access_allowed":False,"physical_input_used":False}
+        vk_map={"enter":0x0D,"return":0x0D,"tab":0x09,"escape":0x1B,"esc":0x1B,"backspace":0x08,
+                "delete":0x2E,"space":0x20,"left":0x25,"up":0x26,"right":0x27,"down":0x28,
+                "home":0x24,"end":0x23,"pageup":0x21,"pagedown":0x22,
+                **{f"f{n}":0x6F+n for n in range(1,13)}}
+        raw_key=args.get("vk",args.get("key"))
+        if isinstance(raw_key,str):
+            vk=vk_map.get(raw_key.strip().lower())
+            if vk is None and len(raw_key)==1 and 32<=ord(raw_key)<=126:
+                vk=ord(raw_key.upper())
+        elif type(raw_key) is int and 1<=raw_key<=254:
+            vk=raw_key
+        else:
+            vk=None
+        if vk is None:
+            raise HiddenLaunchError("HIDDEN_INPUT_KEY_INVALID",{"key":raw_key,"retry_safe":False})
+        U.PostMessageW(dest,0x0100,vk,0) # WM_KEYDOWN
+        U.PostMessageW(dest,0x0101,vk,0) # WM_KEYUP
+        return {"ok":True,"action":"key","vk":vk,"target_hwnd":dest,
+                "route":"HIDDEN_DESKTOP_HWND_INPUT","private_desktop":desktop,
+                "owner_desktop_access_allowed":False,"physical_input_used":False}
     if command=="capture_window":
         from cua_hidden_capture import capture_owned_window
         target=verify_owned_hwnd(args.get("hwnd"),expected_pid=args.get("pid"),expected_create_time=args.get("create_time"))

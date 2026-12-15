@@ -40,10 +40,18 @@ KNOWN: dict[str, dict[str, Any]] = {
     "git":        {"exe": "git.exe", "kind": "cli_tool", "cli": ["git"]},
     "github":     {"exe": "gh.exe", "kind": "cli_tool", "cli": ["gh"]},
     "claude-desktop": {"exe": "claude-desktop.exe", "kind": "msix_fulltrust_electron"},
+    "telegram":   {"exe": "Telegram.exe", "kind": "win32"},
+    "discord":    {"exe": "Discord.exe", "kind": "electron", "isolated_electron": True},
+    "vlc":        {"exe": "vlc.exe", "kind": "win32"},
+    "calc":       {"exe": "calc.exe", "kind": "win32"},
+    "obs":        {"exe": "obs64.exe", "kind": "win32"},
+    "7zip":       {"exe": "7zFM.exe", "kind": "win32"},
 }
 ALIASES = {"google chrome": "chrome", "edge": "msedge", "code": "vscode", "visual studio code": "vscode",
            "ms excel": "excel", "ms word": "word", "gh": "github", "mspaint": "paint",
-           "agy": "antigravity", "claude": "claude-desktop", "claude desktop": "claude-desktop"}
+           "agy": "antigravity", "claude": "claude-desktop", "claude desktop": "claude-desktop",
+           "telegram desktop": "telegram", "telegram.exe": "telegram", "discord.exe": "discord",
+           "vlc.exe": "vlc", "calculator": "calc", "obs studio": "obs", "7z": "7zip", "7zfm": "7zip"}
 # Hidden-desktop UIA is proven only for what the integration tests really drove.
 PROVEN_HIDDEN = {"notepad.exe", "wordpad.exe", "mspaint.exe", "excel.exe", "winword.exe", "powerpnt.exe", "charmap.exe"}
 
@@ -73,13 +81,22 @@ def _progid_registered(progid: str) -> bool:
 
 
 def _candidates(executable: str) -> list[Path]:
-    local, files, files86 = (os.environ.get(name, "") for name in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"))
+    local, roaming, files, files86 = (os.environ.get(name, "") for name in ("LOCALAPPDATA", "APPDATA", "ProgramFiles", "ProgramFiles(x86)"))
     stem = Path(executable).stem
-    roots = [Path(local) / "Programs" / stem, Path(local) / "Programs" / stem.lower(), Path(files) / stem,
-             Path(files86) / stem, Path(local) / "Programs" / "Microsoft VS Code",
+    roots = [Path(local) / "Programs" / stem, Path(local) / "Programs" / stem.lower(),
+             Path(roaming) / f"{stem} Desktop", Path(roaming) / stem,
+             Path(local) / "Microsoft" / "WindowsApps",
+             Path(files) / stem, Path(files86) / stem, Path(f"K:/{stem}"),
+             Path(files) / "VideoLAN" / "VLC", Path(files) / "7-Zip", Path(files) / "obs-studio" / "bin" / "64bit",
+             Path(local) / "Programs" / "Microsoft VS Code",
              Path(files) / "Microsoft VS Code", Path(files) / "Windows NT" / "Accessories",
              Path(files) / "Google" / "Chrome" / "Application", Path(files) / "Microsoft Office" / "root" / "Office16",
              Path(files86) / "Microsoft Office" / "root" / "Office16", Path(os.environ.get("WINDIR", "")) / "System32"]
+    if local and stem.lower() == "discord":
+        discord_root = Path(local) / "Discord"
+        if discord_root.is_dir():
+            for app_dir in sorted(discord_root.glob("app-*"), reverse=True):
+                roots.insert(0, app_dir)
     return [root / executable for root in roots if str(root)]
 
 
@@ -197,11 +214,11 @@ def routes(app: dict) -> list[dict]:
                       "launch_allowed": True,
                       "use": "hub ops app_open/app_observe/app_act/app_capture/app_close",
                       "note": "isolated user-data-dir and extensions-dir on the private desktop; UIA3 accessibility enabled"})
-    elif known.get("isolated_electron") or app.get("catalog_route") == "hidden_desktop_electron_isolated":
+    elif kind in {"electron", "chromium_embedded"} or known.get("isolated_electron") or app.get("catalog_route") == "hidden_desktop_electron_isolated":
         found.append({"route": "hidden_desktop_electron_isolated", "background": True, "status": "expected",
                       "launch_allowed": True,
-                      "use": "hub ops app_open/app_observe/app_act/app_capture/app_close",
-                      "note": "isolated user-data-dir and extensions-dir on private desktop"})
+                      "use": "hub ops app_open/app_observe/app_act/app_input/app_capture/app_close",
+                      "note": "isolated user-data-dir and extensions-dir on private desktop; UIA3 accessibility enabled"})
     if kind == "cli_tool":
         return found or [{"route": "cli", "background": True, "status": "expected", "evidence": app["executable"],
                           "use": "Bridge start_process"}]

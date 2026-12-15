@@ -24,7 +24,7 @@ SCOPES = {
     "owner_chrome_hidden": {"owner_chrome_hidden", "site_read"},
     "private_browser": {"private_browser", "managed_browser"},
     "private_app": {"app_discover", "app_open", "app_windows", "app_observe",
-                    "app_find", "app_act", "app_capture", "app_document", "app_close"},
+                    "app_find", "app_act", "app_input", "app_capture", "app_document", "app_close"},
     "locks": {"resource_claim", "resource_list", "resource_release"},
     "artifacts": {"task_file"},
 }
@@ -34,7 +34,7 @@ READ_ONLY = {"info", "tabs", "observe", "snapshot", "read", "download_read", "sc
 OWNER_CHROME_HIDDEN_COMMANDS = ("preflight", "status", "open", "list", "navigate", "reload", "observe", "read", "act", "wait_for", "screenshot", "close")
 OWNER_CHROME_HIDDEN_READ_ONLY = {"preflight", "status", "list", "observe", "read", "wait_for", "screenshot"}
 SITE_READ_COMMANDS = ("plan", "read")
-MUTATIONS = {"session_close", "task_cancel", "resource_claim", "resource_release", "app_open", "app_act", "app_close"}
+MUTATIONS = {"session_close", "task_cancel", "resource_claim", "resource_release", "app_open", "app_act", "app_input", "app_close"}
 FORBIDDEN_BROWSER_ARGS = frozenset({"route", "foreground", "headless", "profile_dir"})
 FORBIDDEN_OWNER_CHROME_HIDDEN_ARGS = frozenset({
     "route", "foreground", "new_window", "newWindow", "window_state", "windowState",

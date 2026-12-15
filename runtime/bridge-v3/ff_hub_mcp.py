@@ -33,7 +33,7 @@ PUBLIC = {"capabilities", "hub_status", "route_plan"}
 OPS = PUBLIC | {"session_open", "session_resume", "session_heartbeat", "session_status", "session_close", "task_cancel",
                 "resource_claim", "resource_release", "resource_list", "permission_check", "permission_describe",
                 "site_read", "owner_chrome_hidden", "browser", "private_browser", "managed_browser", "app_discover", "app_open", "app_windows", "app_observe", "app_find",
-                "app_act", "app_capture", "app_document", "app_close", "files", "terminal", "request_status",
+                "app_act", "app_input", "app_capture", "app_document", "app_close", "files", "terminal", "request_status",
                 "audit_read"}
 _PRIVATE_RESULT_KEYS = frozenset({"session_secret", "resume_token", "_mcp_owner", "_mcp_pending"})
 
