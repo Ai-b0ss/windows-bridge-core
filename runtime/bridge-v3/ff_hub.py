@@ -1841,9 +1841,24 @@ class Hub:
                 return child_session_client.list_windows()
             if op == "app_capture":
                 self._permit(session, "read_diagnose", action=op)
-                return child_session_client.capture()
+                return child_session_client.capture(
+                    mode=str(args.get("mode") or "png"),
+                    seconds=float(args.get("seconds", 3.0)),
+                    since_frame_id=args.get("since_frame_id"),
+                    fps=int(args.get("fps", 10)),
+                    include_base64=bool(args.get("include_base64", False)),
+                )
             if op == "app_input":
                 self._permit(session, "own_resources", action=op)
+                if isinstance(args.get("actions"), list):
+                    return child_session_client.send_batch(
+                        args["actions"],
+                        wait_change_ms=int(args.get("wait_change_ms", 350)),
+                        record_clip=bool(args.get("record_clip", True)),
+                        clip_fps=int(args.get("clip_fps", 10)),
+                        include_base64=bool(args.get("include_base64", False)),
+                        include_final_image=bool(args.get("include_final_image", True)),
+                    )
                 return child_session_client.send_input(
                     str(args.get("action") or ""),
                     **{k: args[k] for k in ("x", "y", "button", "double", "delta", "text", "vk", "key") if k in args},
@@ -1852,8 +1867,10 @@ class Hub:
                 self._permit(session, "read_diagnose", action=op)
                 return child_session_client.watch(
                     prev_sha256=args.get("prev_sha256"),
+                    after_frame_id=args.get("after_frame_id"),
                     timeout_ms=int(args.get("timeout_ms", 5000)),
                     poll_ms=int(args.get("poll_ms", 250)),
+                    mode=str(args.get("mode") or "auto"),
                 )
             if op == "app_close":
                 res = child_session_client.close(
@@ -2582,7 +2599,9 @@ class Hub:
             except Exception:
                 pass
         return {
-            "child_session": child_session_client.health(timeout=0.35),"hub_version": HUB_VERSION, "pid": os.getpid(), "uptime_seconds": round(time.time() - self.started_at, 1),
+            "child_session": child_session_client.health(timeout=0.35),
+            "realtime_stream": child_session_client.realtime_health(timeout=0.3),
+            "hub_version": HUB_VERSION, "pid": os.getpid(), "uptime_seconds": round(time.time() - self.started_at, 1),
                 "sessions": self.store.sessions(), "private_desktops": len(self._hidden),
                 "browser_manager": {"running": getattr(self.browser, "running", lambda: None)(),
                                     "starts": getattr(self.browser, "starts", None)},

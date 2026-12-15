@@ -1,4 +1,4 @@
-"""HTTP client for the local Windows Child Session worker (Session 2, elevated DWM/UWP/UAC)."""
+"""HTTP client for the local Windows Child Session worker (:39096) and Realtime stream daemon (:39097)."""
 from __future__ import annotations
 
 import base64
@@ -19,14 +19,26 @@ def host_url() -> str:
     return os.environ.get("FF_CHILD_SESSION_HOST_URL", "http://127.0.0.1:39095").rstrip("/")
 
 
-def _json_request(method: str, path: str, body: dict[str, Any] | None = None, *, timeout: float = 10.0) -> dict[str, Any]:
-    url = worker_url() + path
+def realtime_url() -> str:
+    return os.environ.get("FF_REALTIME_URL", "http://127.0.0.1:39097").rstrip("/")
+
+
+def _json_request_base(base_url: str, method: str, path: str, body: dict[str, Any] | None = None, *, timeout: float = 10.0) -> dict[str, Any]:
+    url = base_url + path
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read()
         return json.loads(raw.decode("utf-8")) if raw else {"ok": True}
+
+
+def _json_request(method: str, path: str, body: dict[str, Any] | None = None, *, timeout: float = 10.0) -> dict[str, Any]:
+    return _json_request_base(worker_url(), method, path, body, timeout=timeout)
+
+
+def _realtime_request(method: str, path: str, body: dict[str, Any] | None = None, *, timeout: float = 10.0) -> dict[str, Any]:
+    return _json_request_base(realtime_url(), method, path, body, timeout=timeout)
 
 
 def health(timeout: float = 1.0) -> dict[str, Any]:
@@ -43,6 +55,26 @@ def health(timeout: float = 1.0) -> dict[str, Any]:
         }
     except Exception as exc:
         return {"available": False, "error": str(exc), "worker_url": worker_url()}
+
+
+def realtime_health(timeout: float = 0.5) -> dict[str, Any]:
+    try:
+        info = _realtime_request("GET", "/health", timeout=timeout)
+        stream = info.get("stream") or {}
+        return {
+            "available": bool(info.get("ok")),
+            "version": info.get("version"),
+            "pid": info.get("pid"),
+            "running": bool(stream.get("running")),
+            "idle_fps": stream.get("idle_fps"),
+            "active_fps": stream.get("active_fps"),
+            "frame_id": stream.get("frame_id"),
+            "buffered_frames": stream.get("buffered_frames"),
+            "ffmpeg_available": bool(stream.get("ffmpeg_available")),
+            "realtime_url": realtime_url(),
+        }
+    except Exception as exc:
+        return {"available": False, "error": str(exc), "realtime_url": realtime_url()}
 
 
 def list_windows(timeout: float = 5.0) -> dict[str, Any]:
@@ -74,7 +106,48 @@ def launch(target: str, *, arguments: list[str] | None = None, wait_s: float = 1
     }
 
 
-def capture(timeout: float = 10.0) -> dict[str, Any]:
+def capture(
+    timeout: float = 10.0,
+    *,
+    mode: str = "png",
+    seconds: float = 3.0,
+    since_frame_id: int | None = None,
+    fps: int = 10,
+    include_base64: bool = False,
+) -> dict[str, Any]:
+    m = (mode or "png").strip().lower()
+    if m == "clip":
+        res = _realtime_request(
+            "POST",
+            "/clip",
+            {
+                "seconds": float(seconds),
+                "since_frame_id": since_frame_id,
+                "fps": int(fps),
+                "include_base64": bool(include_base64),
+            },
+            timeout=max(timeout, 15.0),
+        )
+        res["control_route"] = "child_session"
+        res["capture_mode"] = "clip"
+        return res
+
+    if m in ("diff", "fast", "jpeg"):
+        try:
+            prefer_crop = "true" if m == "diff" else "false"
+            res = _realtime_request(
+                "GET",
+                f"/frame/latest?include_image=true&prefer_crop={prefer_crop}",
+                timeout=min(timeout, 3.0),
+            )
+            if res.get("ok"):
+                res["control_route"] = "child_session"
+                res["capture_mode"] = m
+                res["mime_type"] = res.get("image_mime", "image/jpeg")
+                return res
+        except Exception:
+            pass  # fall back to raw worker PNG capture
+
     url = worker_url() + "/screenshot"
     req = urllib.request.Request(url, method="GET")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -91,6 +164,7 @@ def capture(timeout: float = 10.0) -> dict[str, Any]:
         "sha256": sha,
         "png_base64": base64.b64encode(png).decode("ascii"),
         "control_route": "child_session",
+        "capture_mode": "png",
     }
 
 
@@ -102,12 +176,59 @@ def send_input(action: str, **kwargs: Any) -> dict[str, Any]:
     return _json_request("POST", "/input", payload, timeout=10.0)
 
 
+def send_batch(
+    actions: list[dict[str, Any]],
+    *,
+    wait_change_ms: int = 350,
+    record_clip: bool = True,
+    clip_fps: int = 10,
+    include_base64: bool = False,
+    include_final_image: bool = True,
+    timeout: float = 25.0,
+) -> dict[str, Any]:
+    res = _realtime_request(
+        "POST",
+        "/batch",
+        {
+            "actions": actions,
+            "wait_change_ms": int(wait_change_ms),
+            "record_clip": bool(record_clip),
+            "clip_fps": int(clip_fps),
+            "include_base64": bool(include_base64),
+            "include_final_image": bool(include_final_image),
+        },
+        timeout=timeout,
+    )
+    res["control_route"] = "child_session"
+    return res
+
+
 def watch(
     *,
     prev_sha256: str | None = None,
+    after_frame_id: int | None = None,
     timeout_ms: int = 5000,
     poll_ms: int = 250,
+    mode: str = "auto",
 ) -> dict[str, Any]:
+    m = (mode or "auto").strip().lower()
+    if after_frame_id is not None or m in ("diff", "fast", "realtime"):
+        try:
+            body: dict[str, Any] = {
+                "timeout_ms": int(timeout_ms),
+                "include_image": True,
+                "prefer_crop": m != "fast",
+            }
+            if after_frame_id is not None:
+                body["after_frame_id"] = int(after_frame_id)
+            res = _realtime_request("POST", "/wait-change", body, timeout=max(5.0, (timeout_ms / 1000.0) + 3.0))
+            if res.get("ok"):
+                res["control_route"] = "child_session"
+                res["watch_mode"] = "realtime"
+                return res
+        except Exception:
+            pass  # fall back to worker PNG poll
+
     start = time.monotonic()
     deadline = start + max(0.1, min(float(timeout_ms) / 1000.0, 30.0))
     step = max(0.05, min(float(poll_ms) / 1000.0, 2.0))
