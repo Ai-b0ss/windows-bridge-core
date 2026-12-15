@@ -1679,6 +1679,8 @@ class Hub:
                 mode = "office"
             elif app["kind"] == "msix_fulltrust_electron":
                 mode = "msix_fulltrust_electron"
+            elif hidden_route["route"] == "hidden_desktop_msix_alias":
+                mode = "msix_alias"
             elif hidden_route["route"] == "hidden_desktop_electron_isolated":
                 mode = "editor_native" if app["kind"] == "electron_editor" and "document_path" in args else "electron_isolated"
             else:
@@ -1686,6 +1688,7 @@ class Hub:
             disallowed = {
                 "office": ("arguments", "working_directory", "window_timeout_s", "code_link"),
                 "msix_fulltrust_electron": ("arguments", "working_directory", "document_path"),
+                "msix_alias": ("working_directory", "document_path", "code_link"),
                 "editor_native": ("arguments", "working_directory", "code_link"),
                 "electron_isolated": ("working_directory", "document_path", "code_link"),
                 "uia": ("code_link", "document_path"),
@@ -1707,6 +1710,11 @@ class Hub:
                 payload = {"command": "launch_app", "app": "claude"}
                 if "code_link" in args:
                     payload["code_link"] = args["code_link"]
+            elif mode == "msix_alias":
+                payload = {"command": "launch_msix_alias", "executable": app["executable"]}
+                for key in ("arguments", "window_timeout_s"):
+                    if key in args:
+                        payload[key] = args[key]
             elif mode == "editor_native":
                 payload = {"command": "editor.launch", "app": editor_app, "document_path": args["document_path"]}
             elif mode == "electron_isolated":
@@ -1786,6 +1794,16 @@ class Hub:
         if op == "app_capture":
             self._permit(session, "read_diagnose", action=op)
             return self._hidden_request(hidden, {"command": "capture_window", "hwnd": args.get("hwnd", hwnd)})
+        if op == "app_watch":
+            self._permit(session, "read_diagnose", action=op)
+            payload = {"command": "watch_window", "hwnd": target_hwnd,
+                       "pid": pid, "create_time": resource["meta"].get("create_time")}
+            for k in ("prev_sha256", "timeout_ms", "poll_ms", "min_change_ratio"):
+                if k in args:
+                    payload[k] = args[k]
+            t_ms = args.get("timeout_ms", 5000)
+            req_timeout = min(max(float(t_ms) / 1000.0 if type(t_ms) in (int, float) else 5.0, 1.0) + 10.0, 45.0)
+            return self._hidden_request(hidden, payload, timeout=req_timeout)
         if op == "app_document":
             self._permit(session, "own_resources", action=op)
             action = args.get("command")
@@ -2388,7 +2406,7 @@ class Hub:
                                     "foreground": "unsupported here; use the existing guarded Bridge desktop route"}},
                 "app_discover": {"args": {"app": "name or absolute path"}},
                 "app_open": {"mutating": True, "risk_class": "app_launch"}, "app_windows": {}, "app_observe": {},
-                "app_find": {}, "app_act": {"mutating": True}, "app_input": {"mutating": True}, "app_capture": {}, "app_close": {"mutating": True},
+                "app_find": {}, "app_act": {"mutating": True}, "app_input": {"mutating": True}, "app_capture": {}, "app_watch": {}, "app_close": {"mutating": True},
                 "request_status": {"args": {"request_key": "str"}},
                 "audit_read": {"args": {"limit": "1..1000"}, "scope": "own session agent_id/task_id only"},
             },
@@ -2837,7 +2855,7 @@ class Hub:
             return journaled(lambda: self._app(session, op, args))
         if op in {"app_open", "app_act", "app_input", "app_close"}:
             return journaled(lambda: self._app(session, op, args))
-        if op in {"app_discover", "app_windows", "app_observe", "app_find", "app_capture"}:
+        if op in {"app_discover", "app_windows", "app_observe", "app_find", "app_capture", "app_watch"}:
             return self._app(session, op, args)
         if op == "request_status":
             return self.store.journal_status(session, str(args.get("request_key") or ""))

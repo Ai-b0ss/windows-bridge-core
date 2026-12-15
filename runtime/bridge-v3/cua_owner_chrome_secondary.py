@@ -23,6 +23,7 @@ Empirical Chrome 158.0.8127.36 basis:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -2857,9 +2858,39 @@ class OwnerChromeHiddenSecondaryManager:
                 return res
 
             if op == "screenshot":
+                shot_err_msg = None
+                for from_surface in (True, False):
+                    try:
+                        params: dict[str, Any] = {"format": "png", "fromSurface": from_surface}
+                        if args.get("full_page"):
+                            params["captureBeyondViewport"] = True
+                        res = self._cdp.send(
+                            "Page.captureScreenshot",
+                            params,
+                            session_id=rec["session_id"],
+                            timeout=3.0,
+                        )
+                        data_b64 = res.get("data") if isinstance(res, dict) else None
+                        if isinstance(data_b64, str) and data_b64:
+                            raw = base64.b64decode(data_b64)
+                            if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                                return {
+                                    "route": ROUTE_NAME,
+                                    "tab_id": rec["tab_id"],
+                                    "target_id": rec["target_id"],
+                                    "engine": "CDP_PAGE_CAPTURE_SCREENSHOT",
+                                    "from_surface": from_surface,
+                                    "image_mime": "image/png",
+                                    "image_base64": data_b64,
+                                    "image_sha256": hashlib.sha256(raw).hexdigest(),
+                                    "bytes": len(raw),
+                                    "visible_to_owner": False,
+                                }
+                    except Exception as exc:
+                        shot_err_msg = str(exc)
                 raise OwnerChromeSecondaryError(
                     "HIDDEN_TARGET_SCREENSHOT_UNSUPPORTED",
-                    "windowless Chrome 158 hidden targets have no OS compositor frame; "
+                    shot_err_msg or "windowless Chrome 158 hidden targets have no OS compositor frame; "
                     "use DOM observe/read/evaluate rather than opening a visible window",
                     tab_id=rec["tab_id"],
                     target_id=rec["target_id"],

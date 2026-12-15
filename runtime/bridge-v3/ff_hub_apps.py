@@ -230,9 +230,15 @@ def routes(app: dict) -> list[dict]:
                              "Code mode, model selection and arbitrary Electron UIA interactions "
                              "require separate postcondition checks; not universally supported."})
     elif kind == "packaged_uwp":
-        found.append({"route": "hidden_desktop_uia", "background": True, "status": "unsupported",
-                      "note": "packaged (UWP/MSIX) applications are activated by the shell on the interactive desktop only; "
-                              "Windows cannot start them on a private desktop"})
+        exe_l = str(app.get("executable") or "").lower()
+        if "\\microsoft\\windowsapps\\" in exe_l and exe_l.endswith(".exe"):
+            found.append({"route": "hidden_desktop_msix_alias", "background": True, "status": "expected",
+                          "launch_allowed": True,
+                          "use": "hub ops app_open/app_observe/app_act/app_input/app_capture/app_watch/app_close",
+                          "note": "MSIX AppExecutionAlias launched suspended on private desktop with dedicated JobObject"})
+        else:
+            found.append({"route": "hidden_desktop_uia", "background": True, "status": "unsupported",
+                          "note": "packaged (UWP/MSIX) applications without an AppExecutionAlias require shell activation"})
     else:
         hidden = {"route": "hidden_desktop_uia", "background": True, "use": "hub ops app_open/app_observe/app_act/app_close",
                   "evidence": "own process on the agent's private Windows desktop; UI Automation patterns, no input events"}

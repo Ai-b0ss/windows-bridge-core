@@ -113,5 +113,40 @@ class UniversalHiddenAppTests(unittest.TestCase):
         self.assertEqual((pt_before.x, pt_before.y), (pt_after.x, pt_after.y))
 
 
+    def test_windowsapps_msix_alias_gets_hidden_route(self):
+        exe = r"C:\Users\user\AppData\Local\Microsoft\WindowsApps\MyStoreApp.exe"
+        opts = ff_hub_apps.routes({"found": True, "kind": "packaged_uwp", "name": "MyStoreApp.exe", "executable": exe})
+        msix = next((r for r in opts if r["route"] == "hidden_desktop_msix_alias"), None)
+        self.assertIsNotNone(msix)
+        self.assertTrue(msix["launch_allowed"])
+        self.assertEqual(msix["status"], "expected")
+
+    def test_watch_owned_window_detects_changed_bbox(self):
+        w_, h_ = 16, 16
+        frame1 = bytearray(w_ * h_ * 4)
+        frame2 = bytearray(w_ * h_ * 4)
+        # Modify pixel at (8, 8)
+        off = (8 * w_ + 8) * 4
+        frame2[off:off + 3] = b"\xff\xff\xff"
+        frames = [(w_, h_, bytes(frame1)), (w_, h_, bytes(frame2))]
+        idx = {"i": 0}
+
+        class _FakeBackend:
+            def capture(self, hwnd):
+                i = min(idx["i"], len(frames) - 1)
+                idx["i"] += 1
+                return frames[i]
+
+        res = cua_hidden_capture.watch_owned_window(
+            123, lambda h: h == 123, timeout_ms=1000, poll_ms=20,
+            backend=_FakeBackend(),
+            identity=lambda h: {"current": "FFBridge-Agent-test", "input": "Default", "target": "FFBridge-Agent-test"},
+        )
+        self.assertTrue(res["changed"])
+        self.assertEqual(res["frames_checked"], 2)
+        self.assertIsNotNone(res["changed_bbox"])
+        self.assertTrue(base64.b64decode(res["image_base64"]).startswith(b"\x89PNG\r\n\x1a\n"))
+
+
 if __name__ == "__main__":
     unittest.main()

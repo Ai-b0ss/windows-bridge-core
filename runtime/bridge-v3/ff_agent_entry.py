@@ -24,7 +24,7 @@ SCOPES = {
     "owner_chrome_hidden": {"owner_chrome_hidden", "site_read"},
     "private_browser": {"private_browser", "managed_browser"},
     "private_app": {"app_discover", "app_open", "app_windows", "app_observe",
-                    "app_find", "app_act", "app_input", "app_capture", "app_document", "app_close"},
+                    "app_find", "app_act", "app_input", "app_capture", "app_watch", "app_document", "app_close"},
     "locks": {"resource_claim", "resource_list", "resource_release"},
     "artifacts": {"task_file"},
 }

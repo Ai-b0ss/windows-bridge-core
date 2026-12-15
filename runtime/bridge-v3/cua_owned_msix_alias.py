@@ -24,17 +24,36 @@ class OwnedMsixAliasProcess:
         if os.name != "nt":
             raise RuntimeError("OWN_MSIX_WINDOWS_ONLY")
         local = os.environ.get("LOCALAPPDATA")
-        expected = Path(local) / "Microsoft" / "WindowsApps" / "claude-desktop.exe" if local else None
-        valid_args=(arguments in ([], ["--force-renderer-accessibility=complete"]))
-        if len(arguments)==3 and arguments[:2]==["--force-renderer-accessibility=complete","--"]:
-            from cua_hidden_apps import claude_code_link
-            try:
-                claude_code_link(arguments[2])
-                valid_args=True
-            except ValueError:
-                valid_args=False
-        if (expected is None or executable != expected or not expected.is_file()
-                or not valid_args or not desktop.startswith("FFBridge-Agent-")):
+        apps_dir = (Path(local) / "Microsoft" / "WindowsApps") if local else None
+        disallowed = {
+            "python.exe", "python3.exe", "pythonw.exe", "wt.exe", "bash.exe",
+            "wsl.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "ubuntu.exe",
+        }
+        exe_path = Path(executable)
+        in_windows_apps = (
+            apps_dir is not None
+            and exe_path.parent.as_posix().casefold() == apps_dir.as_posix().casefold()
+            and exe_path.suffix.casefold() == ".exe"
+            and exe_path.name.casefold() not in disallowed
+            and exe_path.is_file()
+        )
+        if exe_path.name.casefold() == "claude-desktop.exe":
+            valid_args = (arguments in ([], ["--force-renderer-accessibility=complete"]))
+            if len(arguments) == 3 and arguments[:2] == ["--force-renderer-accessibility=complete", "--"]:
+                from cua_hidden_apps import claude_code_link
+                try:
+                    claude_code_link(arguments[2])
+                    valid_args = True
+                except ValueError:
+                    valid_args = False
+        else:
+            valid_args = (
+                isinstance(arguments, list)
+                and len(arguments) <= 16
+                and all(isinstance(a, str) and len(a) <= 1024 and "\0" not in a for a in arguments)
+            )
+        expected = exe_path
+        if (not in_windows_apps or not valid_args or not desktop.startswith("FFBridge-Agent-")):
             raise RuntimeError("OWN_MSIX_ALIAS_INVALID")
         u = ctypes.WinDLL("user32", use_last_error=True)
         u.GetThreadDesktop.argtypes = [w.DWORD]

@@ -505,6 +505,57 @@ def handle(args):
         return {"ok":True,"action":"key","vk":vk,"target_hwnd":dest,
                 "route":"HIDDEN_DESKTOP_HWND_INPUT","private_desktop":desktop,
                 "owner_desktop_access_allowed":False,"physical_input_used":False}
+    if command=="launch_msix_alias":
+        from cua_owned_msix_alias import OwnedMsixAliasProcess
+        from cua_native_core import NativeError
+        from cua_native_hwnd import Win32Transport
+        raw_exe=args.get("executable")
+        if not isinstance(raw_exe,str) or not raw_exe.strip():
+            raise HiddenLaunchError("OWN_MSIX_ALIAS_INVALID")
+        exe=Path(raw_exe)
+        argv=list(args.get("arguments") or [])
+        timeout=min(max(float(args.get("window_timeout_s",20)),1.0),60.0)
+        p=OwnedMsixAliasProcess(exe,argv,desktop)
+        register_app(p);deadline=time.monotonic()+timeout;transport=Win32Transport()
+        try:
+            while time.monotonic()<deadline:
+                if p.poll() is not None:
+                    apps.pop(p.pid,None);app_tokens.pop(p.pid,None)
+                    raise HiddenLaunchError("HIDDEN_APP_EXITED_BEFORE_WINDOW",{"exit_code":p.returncode})
+                best=None
+                for hwnd in windows(p.pid):
+                    if not U.IsWindowVisible(hwnd) or U.GetWindow(hwnd,4):continue
+                    try:info=transport.window_info(hwnd)
+                    except NativeError as exc:
+                        if exc.code=="STALE_TARGET":continue
+                        raise
+                    g=info.get("geometry") or {}
+                    area=max(0,g.get("right",0)-g.get("left",0))*max(0,g.get("bottom",0)-g.get("top",0))
+                    if area>0 and (best is None or area>best[0]):best=(area,hwnd,info)
+                if best:
+                    _,hwnd,info=best
+                    owned_target=verify_owned_hwnd(hwnd,expected_pid=p.pid,expected_create_time=app_tokens[p.pid])
+                    return {"app":exe.name,"executable":str(exe),"pid":owned_target["pid"],"create_time":owned_target["create_time"],
+                            "hwnd":hwnd,"desktop":desktop,"class_name":info["class_name"],"title":info.get("title"),
+                            "route":"HIDDEN_DESKTOP_MSIX_ALIAS","physical_input_used":False}
+                time.sleep(.05)
+            raise HiddenLaunchError("HIDDEN_APP_WINDOW_NOT_FOUND",{"hint":"no visible top-level window appeared for MSIX alias"})
+        except BaseException:
+            if p.poll() is None:p.kill()
+            try:p.wait(timeout=5)
+            except Exception:pass
+            apps.pop(p.pid,None);app_tokens.pop(p.pid,None)
+            raise
+    if command=="watch_window":
+        from cua_hidden_capture import watch_owned_window
+        target=verify_owned_hwnd(args.get("hwnd"),expected_pid=args.get("pid"),expected_create_time=args.get("create_time"))
+        return watch_owned_window(
+            target["hwnd"], owns,
+            prev_sha256=args.get("prev_sha256"),
+            timeout_ms=args.get("timeout_ms", 5000),
+            poll_ms=args.get("poll_ms", 100),
+            min_change_ratio=args.get("min_change_ratio", 0.001),
+        )
     if command=="capture_window":
         from cua_hidden_capture import capture_owned_window
         target=verify_owned_hwnd(args.get("hwnd"),expected_pid=args.get("pid"),expected_create_time=args.get("create_time"))
