@@ -39,6 +39,7 @@ from typing import Any, Callable
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import ff_hub_apps as apps
+import cua_child_session_client as child_session_client
 from cua_owner_chrome_secondary import (
     OwnerChromeHiddenSecondaryManager,
     OwnerChromeSecondaryError,
@@ -1658,6 +1659,53 @@ class Hub:
             return apps.plan(str(args.get("app") or ""), catalog=self.app_catalog)
         if op == "app_open":
             query = str(args.get("app") or "")
+            requested_route = str(args.get("route") or "").strip().lower()
+            is_shell_or_uwp_uri = (
+                query.lower().startswith(("shell:", "ms-settings:"))
+                or ("!" in query and "\\" not in query and "/" not in query)
+            )
+            if requested_route == "child_session" or is_shell_or_uwp_uri:
+                cs_health = child_session_client.health(timeout=1.5)
+                if not cs_health.get("available"):
+                    raise HubError("CHILD_SESSION_UNAVAILABLE", "elevated child session worker is not reachable",
+                                   worker_url=cs_health.get("worker_url"), detail=cs_health.get("error"))
+                target = query
+                if not is_shell_or_uwp_uri:
+                    plan = apps.plan(query, catalog=self.app_catalog)
+                    if plan["app"].get("found") and plan["app"].get("executable"):
+                        target = plan["app"]["executable"]
+                self._permit(session, "app_launch", {"app": target, "aliases": [query]}, action="app_open")
+                wait_s = args.get("window_timeout_s", 2.0)
+                if type(wait_s) not in (int, float) or not math.isfinite(wait_s) or not 0.1 <= wait_s <= 60:
+                    raise HubError("ARGS_INVALID", field="window_timeout_s", execution_started=False)
+                raw_args = args.get("arguments")
+                arg_list = list(raw_args) if isinstance(raw_args, list) else ([str(raw_args)] if isinstance(raw_args, str) and raw_args else None)
+                launched = child_session_client.launch(target, arguments=arg_list, wait_s=float(wait_s))
+                app_id = f"cs-{cs_health.get('session_id', 2)}-{int(time.time() * 1000)}-{launched.get('hwnd') or launched.get('pid') or 0}"
+                self.store.claim(
+                    session,
+                    "app_session",
+                    app_id,
+                    meta={
+                        "route": "child_session",
+                        "child_session": True,
+                        "target": target,
+                        "pid": launched.get("pid"),
+                        "hwnd": launched.get("hwnd"),
+                        "session_id": cs_health.get("session_id"),
+                        "elevated": cs_health.get("elevated"),
+                    },
+                )
+                return {
+                    **launched,
+                    "app_id": app_id,
+                    "control_route": "child_session",
+                    "route_status": "proven",
+                    "route_note": "elevated Windows Child Session (DWM/UWP/UAC)",
+                    "visible_to_owner": False,
+                    "session_id": cs_health.get("session_id"),
+                    "elevated": cs_health.get("elevated"),
+                }
             plan = apps.plan(query, catalog=self.app_catalog)
             app = plan["app"]
             if not app.get("found"):
@@ -1670,6 +1718,36 @@ class Hub:
                 None,
             )
             if hidden_route is None:
+                cs_health = child_session_client.health(timeout=0.5)
+                if cs_health.get("available"):
+                    target = app.get("executable") or query
+                    self._permit(session, "app_launch", {"app": target, "aliases": [entry["app_id"]] if entry else [query]}, action="app_open")
+                    launched = child_session_client.launch(target, wait_s=float(args.get("window_timeout_s", 2.0)))
+                    app_id = f"cs-{cs_health.get('session_id', 2)}-{int(time.time() * 1000)}-{launched.get('hwnd') or launched.get('pid') or 0}"
+                    self.store.claim(
+                        session,
+                        "app_session",
+                        app_id,
+                        meta={
+                            "route": "child_session",
+                            "child_session": True,
+                            "target": target,
+                            "pid": launched.get("pid"),
+                            "hwnd": launched.get("hwnd"),
+                            "session_id": cs_health.get("session_id"),
+                            "elevated": cs_health.get("elevated"),
+                        },
+                    )
+                    return {
+                        **launched,
+                        "app_id": app_id,
+                        "control_route": "child_session",
+                        "route_status": "proven",
+                        "route_note": "auto-routed to elevated Windows Child Session",
+                        "visible_to_owner": False,
+                        "session_id": cs_health.get("session_id"),
+                        "elevated": cs_health.get("elevated"),
+                    }
                 raise HubError("APP_BACKGROUND_ROUTE_UNSUPPORTED", "this program cannot run on a private desktop",
                                app=app["name"], kind=app["kind"], routes=plan["routes"])
             self._permit(session, "app_launch",
@@ -1758,6 +1836,34 @@ class Hub:
         resource = self.store.require_owned(session, "app_session", str(args.get("app_id") or ""))
         if resource["meta"].get("managed_browser") or resource["meta"].get("private_browser"):
             raise HubError("APP_NOT_OWNED", execution_started=False)
+        if resource["meta"].get("route") == "child_session":
+            if op == "app_windows":
+                return child_session_client.list_windows()
+            if op == "app_capture":
+                self._permit(session, "read_diagnose", action=op)
+                return child_session_client.capture()
+            if op == "app_input":
+                self._permit(session, "own_resources", action=op)
+                return child_session_client.send_input(
+                    str(args.get("action") or ""),
+                    **{k: args[k] for k in ("x", "y", "button", "double", "delta", "text", "vk", "key") if k in args},
+                )
+            if op == "app_watch":
+                self._permit(session, "read_diagnose", action=op)
+                return child_session_client.watch(
+                    prev_sha256=args.get("prev_sha256"),
+                    timeout_ms=int(args.get("timeout_ms", 5000)),
+                    poll_ms=int(args.get("poll_ms", 250)),
+                )
+            if op == "app_close":
+                res = child_session_client.close(
+                    pid=args.get("pid", resource["meta"].get("pid")),
+                    hwnd=args.get("hwnd", resource["meta"].get("hwnd")),
+                )
+                self.store.release(session, resource_id=resource["resource_id"])
+                return res
+            raise HubError("APP_CHILD_SESSION_OP_UNSUPPORTED", op=op,
+                           hint="child_session supports app_windows, app_capture, app_input, app_watch, app_close")
         hidden = self._hidden_session(session, create=False)
         hwnd, pid = resource["meta"]["hwnd"], resource["meta"]["pid"]
         # An app_id is authority over one process incarnation, never every window on its
@@ -2475,7 +2581,8 @@ class Hub:
                             sec_info[key] = raw_sec[key]
             except Exception:
                 pass
-        return {"hub_version": HUB_VERSION, "pid": os.getpid(), "uptime_seconds": round(time.time() - self.started_at, 1),
+        return {
+            "child_session": child_session_client.health(timeout=0.35),"hub_version": HUB_VERSION, "pid": os.getpid(), "uptime_seconds": round(time.time() - self.started_at, 1),
                 "sessions": self.store.sessions(), "private_desktops": len(self._hidden),
                 "browser_manager": {"running": getattr(self.browser, "running", lambda: None)(),
                                     "starts": getattr(self.browser, "starts", None)},
