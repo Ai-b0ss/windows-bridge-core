@@ -521,14 +521,18 @@ class RealIsolatedHubMcpTests(unittest.TestCase):
         self.assertEqual(denied_term["error_code"], "PERMISSION_REQUIRED")
         self.assertFalse((self.state / "terminal").exists())
 
-        ok, denied_pb = c.call_hub({
-            "op": "private_browser",
-            "task_id": "task-alpha",
-            "request_key": "deny-pb-0001",
-            "args": {"command": "open"},
-        })
-        self.assertFalse(ok)
-        self.assertEqual(denied_pb["error_code"], "PERMISSION_REQUIRED")
+        Policy(self.state / "policy.json").set_default("app_launch", "ask")
+        try:
+            ok, denied_pb = c.call_hub({
+                "op": "private_browser",
+                "task_id": "task-alpha",
+                "request_key": "deny-pb-0001",
+                "args": {"command": "open"},
+            })
+            self.assertFalse(ok)
+            self.assertEqual(denied_pb["error_code"], "PERMISSION_REQUIRED")
+        finally:
+            Policy(self.state / "policy.json").set_default("app_launch", "allow")
 
         ok, denied_fg = c.call_hub({
             "op": "browser",

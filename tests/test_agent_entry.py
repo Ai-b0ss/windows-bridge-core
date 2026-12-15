@@ -115,6 +115,7 @@ class AgentEntryTest(unittest.TestCase):
         self.expect("ENTRY_BROWSER_COMMAND_DENIED", "private_browser", token=token, session=session,
                     args={"command": "open", "foreground": True})
         self.expect("ENTRY_SCOPE_DENIED", "browser", token=token, session=session, args={"command": "open"})
+        self.hub.policy.set_default("app_launch", "ask")
         self.expect("PERMISSION_REQUIRED", "private_browser", token=token, session=session,
                     args={"command": "open"}, key="chrome-0001")
 
