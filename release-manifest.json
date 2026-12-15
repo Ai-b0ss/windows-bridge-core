@@ -377,7 +377,7 @@
     "runtime/bridge-v3/cua_hidden_apps.py": "8bf74418893cbe5660f6abe6ac1fbe6f8f34f76bde4289fe91f2c66a5e30ca2a",
     "runtime/bridge-v3/cua_hidden_capture.py": "a4561f27c20c1fd53af192554e212e18c86aac9dbe8beccd69fb59b164d936fa",
     "runtime/bridge-v3/cua_hidden_chrome.py": "a2cda11353d3a4367d68c4682809034b2e07e4c85229ddd69a3bba838f4774b7",
-    "runtime/bridge-v3/cua_hidden_desktop.py": "dc730922a9da9c0e6f928d7ad86f38d61e7c41d4f1f97bf885f7482a6c2a2cb7",
+    "runtime/bridge-v3/cua_hidden_desktop.py": "165bf6c389af5725687eef570c8766877c79c3a52079baa7541ff8946037ee2e",
     "runtime/bridge-v3/cua_hidden_worker.py": "67add3f044b1746fc68ddb14c2b95fc063aa59f1ffabbe645dcff0bbfeba5e70",
     "runtime/bridge-v3/cua_input_arbiter.py": "97043d5303ab47692924fbfe0de5f7971fdb2151683fb5e94cb906ee03b5babe",
     "runtime/bridge-v3/cua_input_router_adapter.py": "0498ea229fa5ab812f523172e0f50976bf95dffcdbeb8090691143356be78d05",

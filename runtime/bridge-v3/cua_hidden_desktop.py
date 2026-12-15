@@ -289,12 +289,14 @@ class HiddenDesktopSession:
                     if set(payload)!={'command'}:raise HiddenDesktopError('HIDDEN_CHROME_OPTION_FORBIDDEN')
                     if self._chrome_profile is not None:raise HiddenDesktopError('HIDDEN_CHROME_ALREADY_LAUNCHED')
                     from cua_browser_profiles import ManagedBrowserProfiles
-                    state=Path(os.environ.get('FF_BRIDGE_ROOT') or Path(os.environ['LOCALAPPDATA'])/'FF-Windows-Bridge')/'state/hidden-chrome'
+                    base_root=os.environ.get('FF_BRIDGE_ROOT') or os.path.realpath(str(Path(os.environ['LOCALAPPDATA'])/'FF-Windows-Bridge'))
+                    state=Path(base_root)/'state/hidden-chrome'
                     self._chrome_profile=ManagedBrowserProfiles(state)
                     payload={**payload,'__owned_browser_root':str(self._chrome_profile.path)}
                 if payload.get('command') in ('editor.launch', 'launch_electron_isolated'):
                     from cua_browser_profiles import ManagedBrowserProfiles
-                    state=Path(os.environ.get('FF_BRIDGE_ROOT') or Path(os.environ['LOCALAPPDATA'])/'FFWindowsBridge')/'state/owned-editor'
+                    base_root=os.environ.get('FF_BRIDGE_ROOT') or os.path.realpath(str(Path(os.environ['LOCALAPPDATA'])/'FFWindowsBridge'))
+                    state=Path(base_root)/'state/owned-editor'
                     profiles=ManagedBrowserProfiles(state)
                     self._editor_profiles.append(profiles)
                     payload={**payload,'__owned_editor_root':str(profiles.path)}
