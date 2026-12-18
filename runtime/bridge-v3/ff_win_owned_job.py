@@ -81,7 +81,7 @@ def require(ok, code):
         raise OSError(code, "winerror=" + str(C.get_last_error()))
 
 
-def launch_bound(api, job, executable, command, env_block, cwd, child_handles):
+def launch_bound(api, job, executable, command, env_block, cwd, child_handles, parent_job=None):
     """There is no create-then-assign interval: JOB_LIST is a creation attribute."""
     size = S()
     api.InitializeProcThreadAttributeList(None, 2, 0, C.byref(size))
@@ -90,7 +90,7 @@ def launch_bound(api, job, executable, command, env_block, cwd, child_handles):
     require(api.InitializeProcThreadAttributeList(attributes, 2, 0, C.byref(size)), "JOB_ATTRIBUTE_INIT_FAILED")
     info, pi = StartupInfoEx(), ProcessInfo()
     handles = (H * 3)(*child_handles)
-    jobs = (H * 1)(job)
+    jobs = (H * 2)(parent_job, job) if parent_job else (H * 1)(job)
     try:
         require(api.UpdateProcThreadAttribute(attributes, 0, 0x20002, handles, C.sizeof(handles), None, None),
                 "JOB_STDIO_HANDLE_LIST_FAILED")
@@ -111,9 +111,75 @@ def launch_bound(api, job, executable, command, env_block, cwd, child_handles):
         api.DeleteProcThreadAttributeList(attributes)
 
 
+def run_scoped_code(argv, *, cwd, env, timeout, agent_job, cleanup_on_success=False):
+    """Keep successful background launches under the agent; reap failed calls."""
+    require(agent_job, "PROCESS_OWNERSHIP_JOB_UNAVAILABLE")
+    proc = OwnedJobProcess(argv, cwd=cwd, env=env, parent_job=agent_job)
+    tails = [bytearray(), bytearray()]
+    errors = []
+    readers = []
+    deadline = time.monotonic() + timeout
+
+    def drain(stream, tail):
+        clipped = False
+        try:
+            with stream:
+                while True:
+                    block = stream.read1(65536)
+                    if not block:
+                        break
+                    tail.extend(block)
+                    if len(tail) > 2_000_004:
+                        clipped = True
+                        del tail[:-2_000_004]
+                if clipped:
+                    # A UTF-8 tail may start inside a multibyte character.
+                    # Allow room for up to three orphan continuation bytes.
+                    for _ in range(3):
+                        if not 0x80 <= tail[0] <= 0xbf:
+                            break
+                        del tail[0]
+        except Exception as exc:
+            errors.append(exc)
+
+    try:
+        proc.stdin.close()
+        for name, tail in zip(("stdout", "stderr"), tails):
+            reader = threading.Thread(target=drain, args=(getattr(proc, name), tail), daemon=True)
+            reader.start()
+            # Only the reader closes its stream. A breakaway writer can keep
+            # the pipe alive beyond job termination and block a concurrent close.
+            setattr(proc, name, None)
+            readers.append(reader)
+        code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+        if cleanup_on_success or code:
+            proc.terminate_tree()
+        for reader in readers:
+            reader.join(max(0, deadline - time.monotonic()))
+            if reader.is_alive():
+                raise subprocess.TimeoutExpired(["run_code"], timeout)
+        if errors:
+            raise errors[0]
+        if not cleanup_on_success and not code and proc.active_members():
+            # The outer agent job still owns these descendants. Keep explicit
+            # infrastructure breakaway compatible with the original agent job.
+            limits = ExtendedLimits()
+            limits.basic.flags = 0x800
+            require(proc._api.SetInformationJobObject(proc._job, 9, C.byref(limits), C.sizeof(limits)),
+                    "OWNED_JOB_RELEASE_FAILED")
+        return code, bytes(tails[0]), bytes(tails[1])
+    except BaseException:
+        proc.terminate_tree()
+        for reader in readers:
+            reader.join(.5)
+        raise
+    finally:
+        proc.close()
+
+
 class OwnedJobProcess:
     """Small binary-stdio Popen contract for Session; job HANDLE stays private."""
-    def __init__(self, argv, *, cwd, env):
+    def __init__(self, argv, *, cwd, env, parent_job=None):
         if os.name != "nt":
             raise OSError("WINDOWS_REQUIRED")
         import msvcrt
@@ -130,7 +196,7 @@ class OwnedJobProcess:
             self._job = api.CreateJobObjectW(None, None)
             require(self._job, "OWNED_JOB_CREATE_FAILED")
             limits = ExtendedLimits()
-            limits.basic.flags = 0x2000  # KILL_ON_JOB_CLOSE; neither breakaway flag.
+            limits.basic.flags = 0x2000 | (0x800 if parent_job else 0)
             require(api.SetInformationJobObject(self._job, 9, C.byref(limits), C.sizeof(limits)),
                     "OWNED_JOB_LIMIT_FAILED")
             sa = SecurityAttributes(C.sizeof(SecurityAttributes), None, True)
@@ -145,7 +211,7 @@ class OwnedJobProcess:
             # Windows requires a case-insensitively sorted, double-NUL block.
             environment = C.create_unicode_buffer("\0".join(k + "=" + v for k, v in sorted(
                 env.items(), key=lambda item: item[0].upper())) + "\0\0")
-            pi = launch_bound(api, self._job, executable, subprocess.list2cmdline(argv), environment, cwd, children)
+            pi = launch_bound(api, self._job, executable, subprocess.list2cmdline(argv), environment, cwd, children, parent_job)
             self._handle, thread, self.pid = pi.process, pi.thread, pi.pid
             for handle in children:
                 api.CloseHandle(handle)
