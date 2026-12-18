@@ -1831,16 +1831,23 @@ def op_run_code(args: dict[str, Any]) -> dict[str, Any]:
         raise RPCError("LANGUAGE_UNSUPPORTED")
     cwd = normalize_path(str(args.get("cwd") or Path.home()))
     env = _sanitized_child_env()
-    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               cwd=str(cwd), env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    try:
-        assign_process_to_agent_job(process)
-        stdout, stderr = process.communicate(timeout=timeout)
-    except BaseException:
-        if process.poll() is None:
-            terminate_pid(process.pid)
-            process.wait(timeout=10)
-        raise
+    if os.name == "nt":
+        from ff_win_owned_job import run_scoped_code
+        returncode, stdout, stderr = run_scoped_code(
+            argv, cwd=str(cwd), env=env, timeout=timeout, agent_job=_AGENT_JOB_HANDLE,
+            cleanup_on_success=args.get("cleanup_on_success") is True)
+    else:
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   cwd=str(cwd), env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            assign_process_to_agent_job(process)
+            stdout, stderr = process.communicate(timeout=timeout)
+        except BaseException:
+            if process.poll() is None:
+                terminate_pid(process.pid)
+                process.wait(timeout=10)
+            raise
+        returncode = process.returncode
     raw_out = safe_decode(stdout)[-500_000:]
     raw_err = safe_decode(stderr)[-500_000:]
     try:
@@ -1851,7 +1858,7 @@ def op_run_code(args: dict[str, Any]) -> dict[str, Any]:
         clean_out = _scrub_live_secret(raw_out)
         clean_err = _scrub_live_secret(raw_err)
     return {
-        "exit_code": process.returncode,
+        "exit_code": returncode,
         "stdout": clean_out,
         "stderr": clean_err,
     }
