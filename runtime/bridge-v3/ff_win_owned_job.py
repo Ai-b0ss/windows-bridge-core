@@ -121,22 +121,35 @@ def run_scoped_code(argv, *, cwd, env, timeout, agent_job, cleanup_on_success=Fa
     deadline = time.monotonic() + timeout
 
     def drain(stream, tail):
+        clipped = False
         try:
-            while True:
-                block = stream.read1(65536)
-                if not block:
-                    return
-                tail.extend(block)
-                # Up to four UTF-8 bytes per returned character.
-                del tail[:-2_000_004]
+            with stream:
+                while True:
+                    block = stream.read1(65536)
+                    if not block:
+                        break
+                    tail.extend(block)
+                    if len(tail) > 2_000_004:
+                        clipped = True
+                        del tail[:-2_000_004]
+                if clipped:
+                    # A UTF-8 tail may start inside a multibyte character.
+                    # Allow room for up to three orphan continuation bytes.
+                    for _ in range(3):
+                        if not 0x80 <= tail[0] <= 0xbf:
+                            break
+                        del tail[0]
         except Exception as exc:
             errors.append(exc)
 
     try:
         proc.stdin.close()
-        for stream, tail in zip((proc.stdout, proc.stderr), tails):
-            reader = threading.Thread(target=drain, args=(stream, tail), daemon=True)
+        for name, tail in zip(("stdout", "stderr"), tails):
+            reader = threading.Thread(target=drain, args=(getattr(proc, name), tail), daemon=True)
             reader.start()
+            # Only the reader closes its stream. A breakaway writer can keep
+            # the pipe alive beyond job termination and block a concurrent close.
+            setattr(proc, name, None)
             readers.append(reader)
         code = proc.wait(timeout=max(0, deadline - time.monotonic()))
         if cleanup_on_success or code:
@@ -157,6 +170,8 @@ def run_scoped_code(argv, *, cwd, env, timeout, agent_job, cleanup_on_success=Fa
         return code, bytes(tails[0]), bytes(tails[1])
     except BaseException:
         proc.terminate_tree()
+        for reader in readers:
+            reader.join(.5)
         raise
     finally:
         proc.close()

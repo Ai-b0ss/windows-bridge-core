@@ -1833,9 +1833,16 @@ def op_run_code(args: dict[str, Any]) -> dict[str, Any]:
     env = _sanitized_child_env()
     if os.name == "nt":
         from ff_win_owned_job import run_scoped_code
-        returncode, stdout, stderr = run_scoped_code(
-            argv, cwd=str(cwd), env=env, timeout=timeout, agent_job=_AGENT_JOB_HANDLE,
-            cleanup_on_success=args.get("cleanup_on_success") is True)
+        if not _AGENT_JOB_HANDLE:
+            raise RPCError("PROCESS_OWNERSHIP_JOB_UNAVAILABLE")
+        if not isinstance(args.get("cleanup_on_success", False), bool):
+            raise RPCError("CLEANUP_ON_SUCCESS_INVALID")
+        try:
+            returncode, stdout, stderr = run_scoped_code(
+                argv, cwd=str(cwd), env=env, timeout=timeout, agent_job=_AGENT_JOB_HANDLE,
+                cleanup_on_success=args.get("cleanup_on_success") is True)
+        except OSError as exc:
+            raise RPCError("OWNED_JOB_EXECUTION_FAILED") from exc
     else:
         process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    cwd=str(cwd), env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

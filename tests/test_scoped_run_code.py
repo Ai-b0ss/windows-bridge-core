@@ -2,7 +2,6 @@ import os
 import subprocess
 import sys
 import time
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -20,9 +19,7 @@ class ScopedCodeTests(unittest.TestCase):
         self.outer = self.api.CreateJobObjectW(None, None)
         self.assertTrue(self.outer)
         self.addCleanup(self.api.CloseHandle, self.outer)
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.cwd = tmp.name
+        self.cwd = str(Path(__file__).resolve().parent)
         self.addCleanup(self.reap)
 
     def reap(self):
@@ -53,6 +50,16 @@ class ScopedCodeTests(unittest.TestCase):
     def test_timeout_after_parent_exits(self):
         with self.assertRaises(subprocess.TimeoutExpired):
             self.execute(self.child + ")", timeout=2)
+        self.assertEqual(self.members(), 0)
+
+    def test_utf8_tail(self):
+        code, out, err = self.execute("import sys;sys.stdout.buffer.write((chr(1046)*1300000+'!').encode())")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.decode()[-500000:], chr(1046)*499999+'!')
+
+    def test_running_timeout(self):
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.execute(self.detached + ";p.wait()", timeout=2)
         self.assertEqual(self.members(), 0)
 
     def test_failed_parent(self):
