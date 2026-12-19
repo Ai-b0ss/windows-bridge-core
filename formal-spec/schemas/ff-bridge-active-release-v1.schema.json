@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ff-windows-bridge.local/schemas/ff-bridge-active-release-v1.schema.json",
+  "title": "FF Windows Bridge Active Release Pointer",
+  "description": "Schema for <BRIDGE_ROOT>\\state\\active-release.json (live schema tag: ff-bridge-active-release/v1).",
+  "type": "object",
+  "required": [
+    "schema", "release_id", "release_name", "release_dir", "source_head",
+    "agent_entrypoint", "agent_entrypoint_sha256", "hub_entrypoint",
+    "browser_hub_entrypoint", "manifest_path", "manifest_sha256",
+    "playwright_root", "updated_at"
+  ],
+  "properties": {
+    "schema": { "const": "ff-bridge-active-release/v1" },
+    "agent_entrypoint": { "type": "string", "minLength": 1 },
+    "agent_entrypoint_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "browser_hub_entrypoint": { "type": "string", "minLength": 1 },
+    "hub_entrypoint": { "type": "string", "minLength": 1 },
+    "manifest_path": { "type": "string", "minLength": 1 },
+    "manifest_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "playwright_root": { "type": "string", "minLength": 1 },
+    "release_dir": { "type": "string", "minLength": 1 },
+    "release_id": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "release_name": { "type": "string", "minLength": 1 },
+    "source_head": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "updated_at": { "type": "string", "format": "date-time" },
+    "previous": {
+      "type": ["object", "null"],
+      "required": [
+        "agent_entrypoint", "agent_entrypoint_sha256", "manifest_sha256",
+        "playwright_root", "release_dir", "release_id", "release_name", "source_head"
+      ],
+      "properties": {
+        "agent_entrypoint": { "type": "string", "minLength": 1 },
+        "agent_entrypoint_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "manifest_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "playwright_root": { "type": "string", "minLength": 1 },
+        "release_dir": { "type": "string", "minLength": 1 },
+        "release_id": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "release_name": { "type": "string", "minLength": 1 },
+        "source_head": { "type": "string", "pattern": "^[0-9a-f]{40}$" }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

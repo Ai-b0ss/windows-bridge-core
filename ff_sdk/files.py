@@ -108,7 +108,8 @@ class FilesClient:
                 f"Expected sha256 {expected_sha256}, actual {before_sha}",
                 {"expected": expected_sha256, "actual": before_sha},
             )
-        text = raw.decode("utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else encoding)
+        has_bom = raw.startswith(b"\xef\xbb\xbf")
+        text = raw.decode("utf-8-sig" if has_bom else encoding)
         occurrences = text.count(old)
         if occurrences == 0:
             raise FFBridgeError("PATCH_NOT_FOUND", f"Target block not found in {p}")
@@ -119,7 +120,8 @@ class FilesClient:
                 {"occurrences": occurrences},
             )
         updated = text.replace(old, new, count if count > 0 else -1)
-        res = self.write(p, updated, encoding=encoding, create_parents=False)
+        write_encoding = "utf-8-sig" if has_bom else encoding
+        res = self.write(p, updated, encoding=write_encoding, create_parents=False)
         res["before_sha256"] = before_sha
         res["replacements"] = occurrences if count <= 0 else min(count, occurrences)
         return res

@@ -4,6 +4,20 @@ Eliminates ~250-350ms python.exe cold-start latency and preserves per-session
 Python variables across agent turns with zero visible console windows.
 """
 from __future__ import annotations
+import ctypes as _repl_ctypes, os as _repl_os, sys as _repl_sys
+def _ensure_repl_single_instance():
+    k32 = _repl_ctypes.windll.kernel32
+    sid = _repl_ctypes.c_uint32(0)
+    if k32.ProcessIdToSessionId(_repl_os.getpid(), _repl_ctypes.byref(sid)):
+        if sid.value > 1:
+            _repl_sys.exit(0)
+    hmutex = k32.CreateMutexW(None, False, "Global\\FF_WarmREPL_Daemon_v1")
+    if hmutex and k32.GetLastError() == 183:
+        _repl_sys.exit(0)
+    globals()["_REPL_MUTEX_HANDLE"] = hmutex
+if __name__ == "__main__":
+    _ensure_repl_single_instance()
+
 
 import contextlib
 import http.server
@@ -23,6 +37,8 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 39086
 MAX_SESSIONS = 32
 MAX_OUTPUT_CHARS = 200_000
+MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
+EVAL_LOCK_TIMEOUT_S = 30.0
 
 
 def _ensure_token(state_dir: Path) -> str:
@@ -42,10 +58,13 @@ class WarmReplEngine:
 
     def __init__(self, preload_ff: bool = True) -> None:
         self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
         self._sessions: dict[str, dict[str, Any]] = {}
         self._session_meta: dict[str, dict[str, Any]] = {}
         self._started_at = time.time()
         self._eval_count = 0
+        self._active_evals = 0
+        self._sessions_count = 0
         self._preload_ff = preload_ff
         self._ff_obj: Any = None
         if preload_ff:
@@ -88,13 +107,25 @@ class WarmReplEngine:
                 "last_used": time.time(),
                 "evals": 0,
             }
+            with self._state_lock:
+                self._sessions_count = len(self._sessions)
         return self._sessions[sid]
 
     def eval_code(self, code: str, *, session_id: str = "default", reset: bool = False) -> dict[str, Any]:
         if not isinstance(code, str) or not code.strip():
             return {"ok": False, "error": "EMPTY_CODE", "stdout": "", "stderr": "", "duration_ms": 0.0}
         t0 = time.perf_counter()
-        with self._lock:
+        if not self._lock.acquire(timeout=EVAL_LOCK_TIMEOUT_S):
+            return {
+                "ok": False,
+                "error": "EVAL_BUSY",
+                "stdout": "",
+                "stderr": "",
+                "duration_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            }
+        with self._state_lock:
+            self._active_evals += 1
+        try:
             sid = (session_id or "default").strip()[:64] or "default"
             ns = self._get_or_create(sid, reset=reset)
             out_buf = io.StringIO()
@@ -108,7 +139,8 @@ class WarmReplEngine:
                 except Exception:
                     ok = False
                     err_text = traceback.format_exc()
-            self._eval_count += 1
+            with self._state_lock:
+                self._eval_count += 1
             meta = self._session_meta[sid]
             meta["last_used"] = time.time()
             meta["evals"] += 1
@@ -125,6 +157,10 @@ class WarmReplEngine:
                 "duration_ms": duration_ms,
                 "vars_count": len([k for k in ns if not k.startswith("_")]),
             }
+        finally:
+            with self._state_lock:
+                self._active_evals = max(0, self._active_evals - 1)
+            self._lock.release()
 
     def list_sessions(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -151,10 +187,12 @@ class WarmReplEngine:
             existed = sid in self._sessions
             self._sessions.pop(sid, None)
             self._session_meta.pop(sid, None)
+            with self._state_lock:
+                self._sessions_count = len(self._sessions)
             return {"ok": True, "session_id": sid, "deleted": existed}
 
     def health(self) -> dict[str, Any]:
-        with self._lock:
+        with self._state_lock:
             return {
                 "ok": True,
                 "service": "ff-warm-repl",
@@ -162,7 +200,8 @@ class WarmReplEngine:
                 "python": sys.version.split()[0],
                 "uptime_s": round(time.time() - self._started_at, 1),
                 "eval_count": self._eval_count,
-                "sessions_count": len(self._sessions),
+                "sessions_count": self._sessions_count,
+                "eval_in_flight": self._active_evals > 0,
                 "ff_preloaded": self._ff_obj is not None,
             }
 
@@ -207,7 +246,18 @@ def create_server(
             if not self._authorized():
                 self._send_json(401, {"ok": False, "error": "UNAUTHORIZED"})
                 return
-            length = int(self.headers.get("Content-Length", "0"))
+            raw_len = (self.headers.get("Content-Length") or "0").strip()
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "INVALID_CONTENT_LENGTH"})
+                return
+            if length < 0:
+                self._send_json(400, {"ok": False, "error": "INVALID_CONTENT_LENGTH"})
+                return
+            if length > MAX_BODY_BYTES:
+                self._send_json(413, {"ok": False, "error": "PAYLOAD_TOO_LARGE", "max_bytes": MAX_BODY_BYTES})
+                return
             try:
                 body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
             except Exception:
@@ -219,7 +269,7 @@ def create_server(
                     session_id=str(body.get("session_id") or "default"),
                     reset=bool(body.get("reset", False)),
                 )
-                self._send_json(200, res)
+                self._send_json(503 if res.get("error") == "EVAL_BUSY" else 200, res)
                 return
             if self.path == "/sessions":
                 action = str(body.get("action") or "list")

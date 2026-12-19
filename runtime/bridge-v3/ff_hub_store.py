@@ -719,6 +719,8 @@ class HubStore:
             ).rowcount
             released = self._db.execute("DELETE FROM resources WHERE state='released' AND released_at<?",
                                         (now - JOURNAL_KEEP_SECONDS,)).rowcount
+            perm_expired = self._db.execute("UPDATE permission_requests SET state='expired' WHERE state='pending' AND at<?",
+                                            (now - 86400,)).rowcount
             top = self._db.execute("SELECT MAX(id) FROM audit").fetchone()[0] or 0
             audit = self._db.execute("DELETE FROM audit WHERE id<=?", (top - AUDIT_KEEP_ROWS,)).rowcount
             auto_vac = self._db.execute("PRAGMA auto_vacuum").fetchone()[0]
@@ -729,4 +731,4 @@ class HubStore:
                 self._db.execute("PRAGMA auto_vacuum=INCREMENTAL")
                 self._db.execute("VACUUM")
             self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        return {"journal_rows_removed": journal, "resource_rows_removed": released, "audit_rows_removed": audit}
+        return {"journal_rows_removed": journal, "resource_rows_removed": released, "audit_rows_removed": audit, "permission_requests_expired": perm_expired}

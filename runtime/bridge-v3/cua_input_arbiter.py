@@ -60,7 +60,16 @@ class FileLeaseStore:
                 try:
                     existing=json.loads(self.guard_path.read_text(encoding='utf-8'))
                     if int(existing.get('expires_ns',0)) <= now:
-                        self.guard_path.unlink(missing_ok=True)
+                        stale_tok = existing.get('token')
+                        reclaim = self.guard_path.with_name(f'{self.guard_path.name}.stale.{os.getpid()}.{time.monotonic_ns()}')
+                        try:
+                            # Re-verify before reclaiming; rename atomically claims the stale file.
+                            cur_existing = json.loads(self.guard_path.read_text(encoding='utf-8'))
+                            if cur_existing.get('token') == stale_tok and int(cur_existing.get('expires_ns', 0)) <= now:
+                                os.replace(self.guard_path, reclaim)
+                                reclaim.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                         continue
                 except Exception:
                     pass
