@@ -2034,27 +2034,61 @@ SESSION_OPS = {"read_process_output", "interact_with_process", "force_terminate"
 DRAIN_LINGER_SECONDS = 1800.0
 
 
-def _peer_ports() -> list[int]:
+def _live_peers() -> dict[str, dict[str, Any]]:
+    """Read without rewriting: an in-flight handover can publish at any time."""
     try:
         raw = json.loads(PEERS_PATH.read_text("utf-8"))
-    except Exception:
+    except (FileNotFoundError, ValueError, RecursionError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    live = {}
+    for key, info in raw.items():
+        if not (1 <= len(key) <= 10 and key.isascii() and key.isdecimal()):
+            continue
+        pid = int(key)
+        if not 0 < pid <= 0xffffffff or key != str(pid) or pid == os.getpid():
+            continue
+        if not isinstance(info, dict):
+            continue
+        port, started = info.get("port"), info.get("started")
+        if type(port) is not int or not 1 <= port <= 65535 or type(started) is not int or started <= 0:
+            continue
+        if "creation_token" in info:
+            if not process_identity_matches(pid, info["creation_token"]):
+                continue
+        else:
+            # Older versions recorded only the drain time (Unix milliseconds).
+            # A process born later cannot own that session. Never impose a
+            # fixed TTL: a draining Bridge can still have long-running jobs.
+            token = process_creation_token(pid)
+            if token is None or token // 10_000 - 11_644_473_600_000 > started:
+                continue
+            info["creation_token"] = token
+        live[key] = info
+    return live
+
+
+def _peer_ports() -> list[int]:
+    try:
+        return list(dict.fromkeys(info["port"] for info in _live_peers().values()))
+    except OSError:
         return []
-    return [int(info["port"]) for info in raw.values() if isinstance(info, dict) and isinstance(info.get("port"), int)]
 
 
 def _write_peer(entry: dict[str, Any] | None) -> None:
-    try:
-        raw = json.loads(PEERS_PATH.read_text("utf-8"))
-        if not isinstance(raw, dict):
-            raw = {}
-    except Exception:
-        raw = {}
-    if entry is None:
-        raw.pop(str(os.getpid()), None)
-    else:
-        raw[str(os.getpid())] = entry
     PEERS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(PEERS_PATH, json.dumps(raw), "utf-8")
+    # Different draining generations can exit at the same time. Protect the
+    # read-modify-replace operation, not just the final atomic rename.
+    with PEERS_PATH.with_suffix(".lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        raw = _live_peers()  # excludes self and prunes stale entries
+        if entry is not None:
+            raw[str(os.getpid())] = entry
+        atomic_write_text(PEERS_PATH, json.dumps(raw), "utf-8")
 
 
 def _forward_to_peer(request: dict[str, Any]) -> dict[str, Any] | None:
@@ -2157,8 +2191,10 @@ def _op_drain_exclusive(args: dict[str, Any]) -> dict[str, Any]:
     threading.Thread(target=_serve_direct, args=(private,), daemon=True).start()
     STATE.private_server = private
     STATE.drain_private_port = port
-    _write_peer({"port": port, "started": now_ms()})
+    published = False
     try:
+        _write_peer({"port": port, "started": now_ms(), "creation_token": source_token})
+        published = True
         shared = STATE.server.socket.share(other)
         response = client_request("127.0.0.1", standby, "adopt_listener", {
             "source_pid": os.getpid(), "source_token": source_token,
@@ -2167,7 +2203,11 @@ def _op_drain_exclusive(args: dict[str, Any]) -> dict[str, Any]:
         if response.get("ok") is not True or (response.get("result") or {}).get("adopted") is not True:
             raise RuntimeError("standby refused listening socket")
     except Exception as exc:
-        _write_peer(None)
+        if published:
+            try:
+                _write_peer(None)
+            except OSError:
+                pass  # A registry I/O error must not prevent listener cleanup.
         STATE.private_server = None
         STATE.drain_private_port = None
         private.shutdown()
