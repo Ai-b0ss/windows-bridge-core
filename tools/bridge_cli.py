@@ -7,6 +7,8 @@ Commands:
     bridge plugins list [--json]
     bridge plugins init <name> [--dir PATH] [--scope public|private] [--port PORT]
     bridge devices [--json]
+    bridge init [--root PATH] [--role ROLE] [--install-shim] [--force] [--json]
+    bridge pair <device> [--os OS] [--role ROLE] [--transport TRANSPORT] [--notes TEXT] [--json]
 
 Zero external dependencies (Python 3 stdlib only).
 """
@@ -28,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 
-CLI_VERSION = "0.1.0"
+CLI_VERSION = "0.2.0"
 
 DEFAULT_CORE_SERVICES: list[dict[str, Any]] = [
     {
@@ -553,6 +555,136 @@ def cmd_devices(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def cmd_init(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve() if args.root else Path.cwd().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    plugins_dir = root / "plugins"
+    plugins_dir.mkdir(parents=True, exist_ok=True)
+    reg_path = Path(args.registry).resolve() if args.registry else (root / "bridge-registry.json")
+
+    created_registry = False
+    if reg_path.exists() and not args.force:
+        registry = json.loads(reg_path.read_text(encoding="utf-8"))
+    else:
+        hostname = socket.gethostname() or "LOCAL-MACHINE"
+        registry = {
+            "plugin_dirs": [str(plugins_dir)],
+            "devices": [
+                {
+                    "name": hostname,
+                    "os": platform.system(),
+                    "role": args.role,
+                    "transport": "loopback-only",
+                    "notes": "Initialized via bridge init",
+                }
+            ],
+        }
+        reg_path.write_text(json.dumps(registry, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        created_registry = True
+
+    shim_installed = None
+    if args.install_shim and platform.system() == "Windows":
+        local_bin = Path.home() / ".local" / "bin"
+        local_bin.mkdir(parents=True, exist_ok=True)
+        shim_path = local_bin / "bridge.cmd"
+        script_abs = Path(__file__).resolve()
+        shim_body = (
+            "@echo off\r\n"
+            "setlocal\r\n"
+            f'set "FF_BRIDGE_REGISTRY={reg_path}"\r\n'
+            'set "PY_EMBED=%LOCALAPPDATA%\\FF-Windows-Bridge\\tools\\python-3.13.9-embed\\python.exe"\r\n'
+            'if exist "%PY_EMBED%" (\r\n'
+            f'  "%PY_EMBED%" "{script_abs}" %*\r\n'
+            "  exit /b %ERRORLEVEL%\r\n"
+            ")\r\n"
+            f'python "{script_abs}" %*\r\n'
+            "exit /b %ERRORLEVEL%\r\n"
+        )
+        shim_path.write_text(shim_body, encoding="utf-8")
+        shim_installed = str(shim_path)
+
+    gh_found = shutil.which("gh") is not None
+    result = {
+        "ok": True,
+        "root": str(root),
+        "plugins_dir": str(plugins_dir),
+        "registry_path": str(reg_path),
+        "created_registry": created_registry,
+        "shim_installed": shim_installed,
+        "python": platform.python_version(),
+        "gh_cli": gh_found,
+    }
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"FF Bridge Init (CLI v{CLI_VERSION})")
+    print(f"  Root:     {root}")
+    print(f"  Plugins:  {plugins_dir}")
+    print(f"  Registry: {reg_path} ({'created' if created_registry else 'kept existing'})")
+    if shim_installed:
+        print(f"  CLI Shim: {shim_installed}")
+    print(f"  Python:   {result['python']} | gh CLI: {'found' if gh_found else 'not found (optional)'}")
+    print()
+    print("Next steps:")
+    print("  1. Run 'bridge status' to inspect live services and plugins.")
+    print("  2. Run 'bridge doctor' to verify health and autostart.")
+    print("  3. Run 'bridge pair <DEVICE>' to register a second laptop or friend's machine.")
+    return 0
+
+
+def cmd_pair(args: argparse.Namespace) -> int:
+    name = args.device.strip()
+    if not name:
+        print("Error: device name cannot be empty.", file=sys.stderr)
+        return 2
+
+    registry, reg_path = load_registry(args.registry)
+    if reg_path is None:
+        reg_path = Path(args.registry).resolve() if args.registry else (Path.cwd() / "bridge-registry.json")
+    devices = list(registry.get("devices", []))
+    entry = {
+        "name": name,
+        "os": args.os,
+        "role": args.role,
+        "transport": args.transport,
+        "notes": args.notes or "",
+    }
+    updated = False
+    for idx, existing in enumerate(devices):
+        if str(existing.get("name", "")).lower() == name.lower():
+            devices[idx] = entry
+            updated = True
+            break
+    if not updated:
+        devices.append(entry)
+    registry["devices"] = devices
+    reg_path.write_text(json.dumps(registry, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    steps = [
+        f"On {name}, download the latest verified FF Bridge release ZIP (or clone for macOS/Linux).",
+        "Run INSTALL-FRIEND.cmd (Windows) or 'python3 tools/bridge_cli.py init' to bootstrap locally.",
+        f"Configure transport '{args.transport}' (see REMOTE-PAIRING.md or docs/CLOUDFLARE_WORKER_SETUP.md) and verify with 'bridge doctor'.",
+    ]
+    payload = {
+        "ok": True,
+        "action": "updated" if updated else "added",
+        "registry_path": str(reg_path),
+        "device": entry,
+        "onboarding_steps": steps,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"{'Updated' if updated else 'Registered'} device '{name}' in {reg_path}")
+    print()
+    print(f"5-minute onboarding checklist for {name} ({args.os}, {args.transport}):")
+    for i, step in enumerate(steps, 1):
+        print(f"  {i}. {step}")
+    return 0
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="bridge", description="Unified CLI for FF Bridge Core, Plugins, and Devices")
     parser.add_argument("--registry", help="Path to bridge-registry.json")
@@ -588,6 +720,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_dev = sub.add_parser("devices", help="List locally registered fleet devices")
     p_dev.add_argument("--json", action="store_true", help="Output JSON")
     p_dev.set_defaults(func=cmd_devices)
+
+
+    p_init = sub.add_parser("init", help="Initialize local bridge-registry.json and plugins folder")
+    p_init.add_argument("--root", help="Bridge root directory (default: current directory)")
+    p_init.add_argument("--role", default="primary", help="Role label for this machine (default: primary)")
+    p_init.add_argument("--install-shim", action="store_true", help="Install bridge.cmd into ~/.local/bin on Windows")
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing bridge-registry.json")
+    p_init.add_argument("--json", action="store_true", help="Output JSON")
+    p_init.set_defaults(func=cmd_init)
+
+    p_pair = sub.add_parser("pair", help="Register a device in local bridge-registry.json and print onboarding steps")
+    p_pair.add_argument("device", help="Device hostname or friendly ID (e.g. LAPTOP-DEV)")
+    p_pair.add_argument("--os", default="Windows", choices=("Windows", "macOS", "Linux"), help="Target OS")
+    p_pair.add_argument("--role", default="friend", help="Role (primary, laptop, family, friend, server)")
+    p_pair.add_argument("--transport", default="cloudflare-mcp", help="Transport (cloudflare-mcp, github-issues, loopback-only)")
+    p_pair.add_argument("--notes", default="", help="Optional notes")
+    p_pair.add_argument("--json", action="store_true", help="Output JSON")
+    p_pair.set_defaults(func=cmd_pair)
 
     return parser
 
