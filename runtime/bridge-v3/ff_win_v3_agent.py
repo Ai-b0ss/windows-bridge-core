@@ -1560,13 +1560,27 @@ def op_search_files(args: dict[str, Any]) -> dict[str, Any]:
         raise RPCError("SEARCH_QUERY_INVALID")
     max_results = min(int(args.get("max_results", 200)), 2000)
     results: list[str] = []
-    for base, dirs, files in os.walk(root):
-        for name in dirs + files:
-            if query in name.lower():
-                results.append(str(Path(base) / name))
-                if len(results) >= max_results:
-                    return {"results": results, "matches": results, "truncated": True}
-    return {"results": results, "matches": results, "truncated": False}
+    # Keep os.walk's link recheck and existing junction traversal semantics.
+    background = None
+    foreground_until = time.monotonic() + 2.0
+    try:
+        for base, dirs, files in os.walk(root):
+            if os.name == "nt" and foreground_until and time.monotonic() >= foreground_until:
+                foreground_until = 0.0
+                # Only lower the current long-running RPC worker, never the listener.
+                priority = ctypes.windll.kernel32.SetThreadPriority
+                if priority(ctypes.c_void_p(-2), 0x10000):  # THREAD_MODE_BACKGROUND_BEGIN
+                    background = priority
+            for group in (dirs, files):
+                for name in group:
+                    if query in name.lower():
+                        results.append(os.path.join(base, name))
+                        if len(results) >= max_results:
+                            return {"results": results, "matches": results, "truncated": True}
+        return {"results": results, "matches": results, "truncated": False}
+    finally:
+        if background is not None:
+            background(ctypes.c_void_p(-2), 0x20000)  # THREAD_MODE_BACKGROUND_END
 
 
 def _find_ripgrep() -> str | None:

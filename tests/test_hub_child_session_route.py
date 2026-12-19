@@ -140,7 +140,10 @@ class TestHubChildSessionRoute(unittest.TestCase):
         self.hub = ff_hub.Hub(Path(self.tmp.name))
 
     def tearDown(self):
-        self.hub.shutdown()
+        try:
+            self.hub.shutdown()
+        finally:
+            self.hub.store.close()
         self.srv.shutdown()
         self.srv.server_close()
         self.rt_srv.shutdown()
@@ -153,10 +156,7 @@ class TestHubChildSessionRoute(unittest.TestCase):
             os.environ.pop("FF_REALTIME_URL", None)
         else:
             os.environ["FF_REALTIME_URL"] = self.prev_rt_env
-        try:
-            self.tmp.cleanup()
-        except PermissionError:
-            pass
+        self.tmp.cleanup()
 
     def _open_session(self):
         res = self.hub.dispatch({"op": "session_open", "args": {"agent_id": "test-agent", "task_id": "t-cs"}})

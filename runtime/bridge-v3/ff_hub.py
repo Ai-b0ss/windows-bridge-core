@@ -100,9 +100,22 @@ def default_state_dir() -> Path:
     return Path(os.environ.get("FF_HUB_STATE") or Path(root) / "state" / "hub")
 
 
+class _LoopbackHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        host, _, port = (req.host or "").partition(":")
+        if host != "127.0.0.1" or not port.isascii() or not port.isdecimal() or req.has_proxy():
+            raise urllib.error.URLError("expected a direct loopback RPC endpoint")
+        return super().http_open(req)
+
+
 def _loopback_opener() -> urllib.request.OpenerDirector:
-    # Loopback only: never send a local key through an environment HTTP proxy.
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    # All Hub RPCs use plain HTTP on 127.0.0.1. Avoid build_opener's per-call
+    # TLS trust store load. Never forward a local key via proxies or redirects.
+    opener = urllib.request.OpenerDirector()
+    for handler in (_LoopbackHTTPHandler(), urllib.request.UnknownHandler(),
+                    urllib.request.HTTPDefaultErrorHandler(), urllib.request.HTTPErrorProcessor()):
+        opener.add_handler(handler)
+    return opener
 
 
 def _pid_alive(pid: int) -> bool:
