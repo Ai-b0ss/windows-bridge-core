@@ -128,12 +128,14 @@ CREATE TABLE IF NOT EXISTS sessions(
   secret_hash TEXT NOT NULL, resume_hash TEXT NOT NULL, state TEXT NOT NULL,
   created_at REAL NOT NULL, last_seen_at REAL NOT NULL, closed_at REAL, note TEXT, entry_grant_id TEXT);
 CREATE INDEX IF NOT EXISTS sessions_owner ON sessions(agent_id, task_id, state);
+CREATE INDEX IF NOT EXISTS sessions_active_created ON sessions(created_at) WHERE state='active';
 CREATE TABLE IF NOT EXISTS resources(
   resource_id TEXT PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, mode TEXT NOT NULL,
   session_id TEXT NOT NULL, agent_id TEXT NOT NULL, task_id TEXT NOT NULL,
   state TEXT NOT NULL, created_at REAL NOT NULL, released_at REAL, meta TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS resources_key ON resources(kind, key, state);
 CREATE INDEX IF NOT EXISTS resources_session ON resources(session_id, state);
+CREATE INDEX IF NOT EXISTS resources_held_kind_created ON resources(kind,created_at) WHERE state='held';
 CREATE TABLE IF NOT EXISTS journal(
   request_key TEXT PRIMARY KEY, agent_id TEXT NOT NULL, task_id TEXT NOT NULL, op TEXT NOT NULL,
   digest TEXT NOT NULL, state TEXT NOT NULL, boot_id TEXT NOT NULL, started_at REAL NOT NULL,
