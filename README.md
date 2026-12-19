@@ -43,6 +43,8 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/PLUGINS.md`](docs/
    bridge status        # live Core services, Plugins, and Windows autostart summary
    bridge doctor        # health diagnostics with concrete fix hints
    bridge plugins list  # discovered public & private modules
+   bridge init          # initialize local registry & plugins folder
+   bridge pair <DEVICE> # register a second laptop or friend's PC
    ```
    *(Or run **`CHECK-BRIDGE.cmd`** to verify `127.0.0.1:39073`. To start/restart manually: `%LOCALAPPDATA%\FF-Windows-Bridge\START-FF.cmd`.)*
 4. Optional ChatGPT / Agent Skills: download `Windows-Bridge-ChatGPT-Skill.zip` or `Windows-Bridge-ChatGPT-Plugin.zip` from the same release and follow [`CHATGPT-SKILL-INSTALL.md`](CHATGPT-SKILL-INSTALL.md).
@@ -75,6 +77,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/PLUGINS.md`](docs/
 ## Documentation Map
 
 ### Platform & Getting Started
+- [**5-Minute Onboarding Guide (`docs/ONBOARDING.md`)**](docs/ONBOARDING.md) — `bridge init`, `bridge pair`, and connecting new laptops or friends.
 - [**Platform Architecture (`docs/ARCHITECTURE.md`)**](docs/ARCHITECTURE.md) — three-layer design (Clients, Core, Plug-ins) and unified `bridge` CLI.
 - [**Plug-in Standard (`docs/PLUGINS.md`)**](docs/PLUGINS.md) — `plugin.json` manifest format, local registry, and separating public vs. private addons.
 - [**Operator Guide / Руководство владельца (RU)**](docs/OPERATOR_GUIDE_RU.md) — day-to-day operations, chat consent, durable `Stop`, Chrome without mouse, hot updates, and response codes.
