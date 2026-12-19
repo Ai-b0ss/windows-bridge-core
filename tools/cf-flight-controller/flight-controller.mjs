@@ -351,7 +351,10 @@ export class FlightController {
           this.dedupeIndex.set(item.dedupe_key, item.flight_id);
         }
       }
-    } catch {}
+      this._prune();
+    } catch (err) {
+      console.error(JSON.stringify({ event: "flight_journal_load_error", path: this.journalPath, error: err instanceof Error ? err.message : String(err) }));
+    }
   }
 
   _persistJournal() {
@@ -378,7 +381,9 @@ export class FlightController {
       const tmp = this.journalPath + ".tmp";
       fs.writeFileSync(tmp, JSON.stringify({ updated_at: Date.now(), flights: serializable }), "utf8");
       fs.renameSync(tmp, this.journalPath);
-    } catch {}
+    } catch (err) {
+      console.error(JSON.stringify({ event: "flight_journal_persist_error", path: this.journalPath, error: err instanceof Error ? err.message : String(err) }));
+    }
   }
 
   _prune() {
@@ -611,6 +616,7 @@ export class FlightController {
 
     if (meta.dedupeKey) this.dedupeIndex.set(meta.dedupeKey, flightId);
     this.flights.set(flightId, flight);
+    this._prune();
 
     flight.promise = (async () => {
       try {
@@ -648,6 +654,7 @@ export class FlightController {
         flight.status = "COMPLETED";
         flight.shieldedResult = this.shield.apply(op, rawData, flightId, meta);
         if (flight.handover_triggered || meta.dedupeKey) this._persistJournal();
+        else this._prune();
         return { ok: true };
       } catch (err) {
         flight.ended_at = Date.now();
@@ -660,6 +667,7 @@ export class FlightController {
             this.dedupeIndex.delete(meta.dedupeKey);
           }
           if (flight.handover_triggered) this._persistJournal();
+          else this._prune();
         } else {
           flight.status = "OUTCOME_UNKNOWN";
           this._persistJournal();

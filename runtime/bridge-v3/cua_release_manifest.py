@@ -7,6 +7,8 @@ import os
 import platform
 import re
 import subprocess
+
+_SUBPROCESS_CREATIONFLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -145,7 +147,7 @@ RUNTIME_SOURCE_MAP = {
 
 
 def _run(argv: list[str], cwd: Path) -> str:
-    cp = subprocess.run(argv, cwd=cwd, text=True, capture_output=True, timeout=15, check=False)
+    cp = subprocess.run(argv, cwd=cwd, text=True, capture_output=True, timeout=15, check=False, creationflags=_SUBPROCESS_CREATIONFLAGS)
     if cp.returncode != 0:
         raise RuntimeError(f"COMMAND_FAILED:{argv[0]}:{cp.stderr.strip()[:300]}")
     return cp.stdout.strip()
@@ -173,6 +175,7 @@ def git_commit_exists(repo: Path, commit: str) -> bool:
         text=True,
         timeout=15,
         check=False,
+        creationflags=_SUBPROCESS_CREATIONFLAGS,
     )
     return cp.returncode == 0 and cp.stdout.strip() == "commit"
 
@@ -229,6 +232,7 @@ def git_blob_bytes(repo: Path, ref: str, rel: str) -> bytes:
         capture_output=True,
         timeout=30,
         check=False,
+        creationflags=_SUBPROCESS_CREATIONFLAGS,
     )
     if cp.returncode != 0:
         raise RuntimeError(f"GIT_BLOB_UNAVAILABLE:{rel}")

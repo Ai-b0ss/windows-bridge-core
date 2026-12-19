@@ -9,9 +9,16 @@ from __future__ import annotations
 
 import importlib.util
 import os
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 VALID_PROFILES = ("full", "thin")
+
+FF_SDK_DEFAULT_MODULES: tuple[str, ...] = (
+    "chrome", "core", "drive", "events", "files", "git",
+    "gui", "hub", "index", "repl", "shell", "tg",
+)
+_NON_MODULE_FILES = frozenset({"__init__", "repl_daemon"})
 
 THIN_KERNEL_OPS: tuple[str, ...] = (
     "ping",
@@ -48,18 +55,37 @@ def resolve_profile(
     return normalized
 
 
+def _discover_ff_sdk_modules(spec: importlib.machinery.ModuleSpec | None) -> list[str]:
+    """Discover `ff_sdk` submodules from search paths without importing them."""
+    if spec is None or not spec.submodule_search_locations:
+        return list(FF_SDK_DEFAULT_MODULES)
+    discovered: set[str] = set()
+    for loc in spec.submodule_search_locations:
+        pkg_dir = Path(loc)
+        if not pkg_dir.is_dir():
+            continue
+        for entry in pkg_dir.glob("*.py"):
+            stem = entry.stem
+            if stem.startswith("_") or stem in _NON_MODULE_FILES:
+                continue
+            discovered.add(stem)
+    return sorted(discovered) if discovered else list(FF_SDK_DEFAULT_MODULES)
+
+
 def detect_ff_sdk() -> dict[str, Any]:
     """Check whether local `ff_sdk` is importable inside `run_code` without importing it."""
+    spec = None
     available = False
     try:
-        available = importlib.util.find_spec("ff_sdk") is not None
+        spec = importlib.util.find_spec("ff_sdk")
+        available = spec is not None
     except Exception:
         available = False
     return {
         "available": available,
         "import": "from ff_sdk import ff",
         "help": "ff.help()",
-        "modules": ["core", "hub", "chrome", "files", "tg", "drive", "shell", "gui"],
+        "modules": _discover_ff_sdk_modules(spec),
         "recommended_for_multi_step": True,
     }
 

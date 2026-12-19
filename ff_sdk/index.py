@@ -1,6 +1,7 @@
 """Local SQLite FTS5 code & knowledge index (`ff.index`) for <10ms full-text search."""
 from __future__ import annotations
 
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -17,6 +18,10 @@ SKIP_DIRS = frozenset({
     "runtime-releases", "dist", "build", ".wrangler", "backups",
 })
 MAX_FILE_BYTES = 262_144  # 256 KiB per file
+
+
+def _norm_root(path: str | Path) -> str:
+    return os.path.normcase(os.path.normpath(str(path)))
 
 
 class CodeIndexClient:
@@ -73,6 +78,8 @@ class CodeIndexClient:
                 for r in conn.execute("SELECT path, mtime, size FROM files").fetchall()
             }
             seen: set[str] = set()
+            completed_roots: set[str] = set()
+            truncated = False
             indexed = 0
             skipped = 0
             now = time.time()
@@ -81,7 +88,10 @@ class CodeIndexClient:
                 root = Path(root_raw)
                 if not root.is_dir():
                     continue
-                root_str = str(root)
+                if (indexed + skipped) >= max_files:
+                    truncated = True
+                    break
+                root_str = _norm_root(root)
                 stack = [root]
                 while stack and (indexed + skipped) < max_files:
                     cur = stack.pop()
@@ -90,6 +100,9 @@ class CodeIndexClient:
                     except OSError:
                         continue
                     for entry in entries:
+                        if (indexed + skipped) >= max_files:
+                            truncated = True
+                            break
                         name = entry.name
                         if entry.is_dir():
                             if name not in SKIP_DIRS and not name.startswith(".stg-"):
@@ -103,7 +116,7 @@ class CodeIndexClient:
                             continue
                         if st.st_size > MAX_FILE_BYTES:
                             continue
-                        p_str = str(entry)
+                        p_str = _norm_root(entry)
                         seen.add(p_str)
                         prev = existing.get(p_str)
                         if prev and abs(prev[0] - st.st_mtime) < 1e-3 and prev[1] == st.st_size:
@@ -120,15 +133,19 @@ class CodeIndexClient:
                             (p_str, root_str, st.st_mtime, st.st_size, now),
                         )
                         indexed += 1
+                if stack or truncated:
+                    truncated = True
+                else:
+                    completed_roots.add(root_str)
 
-            # Prune deleted files belonging to the scanned roots
-            root_strs = {str(Path(r)) for r in roots}
+            # Prune deleted files only for roots whose traversal completed without truncation
             pruned = 0
-            for r in conn.execute("SELECT path, root FROM files").fetchall():
-                if r["root"] in root_strs and r["path"] not in seen:
-                    conn.execute("DELETE FROM files WHERE path = ?", (r["path"],))
-                    conn.execute("DELETE FROM files_fts WHERE path = ?", (r["path"],))
-                    pruned += 1
+            if completed_roots:
+                for r in conn.execute("SELECT path, root FROM files").fetchall():
+                    if _norm_root(r["root"]) in completed_roots and _norm_root(r["path"]) not in seen:
+                        conn.execute("DELETE FROM files WHERE path = ?", (r["path"],))
+                        conn.execute("DELETE FROM files_fts WHERE path = ?", (r["path"],))
+                        pruned += 1
             conn.commit()
             total = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
         finally:
@@ -140,6 +157,7 @@ class CodeIndexClient:
             "skipped_unchanged": skipped,
             "pruned": pruned,
             "total_files": total,
+            "truncated": truncated,
             "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 

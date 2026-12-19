@@ -140,6 +140,7 @@ def _enforce_computer_use_background_policy(args: dict[str, Any]) -> bool:
 
 
 _HIDDEN_SESSIONS: dict[str, Any] = {}
+_HIDDEN_CLOSING: int = 0
 _HIDDEN_LOCK = __import__("threading").Lock()
 
 
@@ -147,9 +148,9 @@ def _drain_without_owned_hidden_sessions(args: dict[str, Any]) -> dict[str, Any]
     # Worker/Desktop handles live in this process and cannot follow the listener.
     # Keep admission serialized until the socket transfer commits or fails.
     with _HIDDEN_LOCK:
-        if _HIDDEN_SESSIONS:
+        if _HIDDEN_SESSIONS or _HIDDEN_CLOSING > 0:
             raise core.RPCError("DRAIN_HIDDEN_SESSIONS_ACTIVE", details={
-                "active_hidden_sessions": len(_HIDDEN_SESSIONS), "execution_started": False,
+                "active_hidden_sessions": len(_HIDDEN_SESSIONS) + _HIDDEN_CLOSING, "execution_started": False,
             })
         return core.op_drain(args)
 
@@ -177,13 +178,24 @@ def _hidden_computer_use(args: dict[str, Any]) -> dict[str, Any]:
                     "supported_apps": session.supported_apps, "physical_input_used": False,
                     "worker_integrity":session.worker_integrity,"webview_debug_port":session.webview_port}
         session_id = args.get("session_id")
-        with _HIDDEN_LOCK:
-            session = _HIDDEN_SESSIONS.get(session_id)
-            if session is not None and command == "hidden_close":
+        global _HIDDEN_CLOSING
+        if command == "hidden_close":
+            with _HIDDEN_LOCK:
+                session = _HIDDEN_SESSIONS.pop(session_id, None)
+                if session is not None:
+                    _HIDDEN_CLOSING += 1
+            if session is None:
+                raise core.RPCError("HIDDEN_SESSION_NOT_FOUND")
+            try:
                 session.close()
-                _HIDDEN_SESSIONS.pop(session_id, None)
-        if session is None:
-            raise core.RPCError("HIDDEN_SESSION_NOT_FOUND")
+            finally:
+                with _HIDDEN_LOCK:
+                    _HIDDEN_CLOSING = max(0, _HIDDEN_CLOSING - 1)
+        else:
+            with _HIDDEN_LOCK:
+                session = _HIDDEN_SESSIONS.get(session_id)
+            if session is None:
+                raise core.RPCError("HIDDEN_SESSION_NOT_FOUND")
         if command == "hidden_close":
             profile_cleanup = [*session.editor_profile_cleanup, *session.browser_profile_cleanup]
             return {"closed": True, "session_id": session_id,

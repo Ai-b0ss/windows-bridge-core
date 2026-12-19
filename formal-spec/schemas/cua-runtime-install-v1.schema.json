@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ff-windows-bridge.local/schemas/cua-runtime-install-v1.schema.json",
+  "title": "CUA Runtime Installation Manifest",
+  "description": "Schema for installed-runtime-manifest.json (live schema tag: cua-runtime-install/v1).",
+  "type": "object",
+  "required": ["schema", "release_id", "source_head", "installed_at", "files", "validation"],
+  "properties": {
+    "schema": { "const": "cua-runtime-install/v1" },
+    "release_id": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "source_head": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "installed_at": { "type": "string", "format": "date-time" },
+    "files": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["bytes", "sha256", "source", "target"],
+        "properties": {
+          "bytes": { "type": "integer", "minimum": 0 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "source": { "type": "string", "minLength": 1 },
+          "target": { "type": "string", "minLength": 1 }
+        },
+        "additionalProperties": false
+      }
+    },
+    "validation": {
+      "type": "object",
+      "required": ["json", "mjs", "powershell", "python", "python_import_smoke"],
+      "properties": {
+        "json": { "type": "integer", "minimum": 0 },
+        "mjs": { "type": "integer", "minimum": 0 },
+        "powershell": { "type": "integer", "minimum": 0 },
+        "python": { "type": "integer", "minimum": 0 },
+        "python_import_smoke": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

@@ -9,6 +9,8 @@ import os
 import re
 import shutil
 import subprocess
+
+_SUBPROCESS_CREATIONFLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import sys
 import tempfile
 import time
@@ -264,6 +266,7 @@ def _public_runtime_source_map(repo: Path, head: str) -> dict[str, str]:
         ["git", "-C", str(repo), "ls-tree", "-r", "--name-only", head,
          "--", "runtime/bridge-v3/"],
         capture_output=True, text=True, timeout=30, check=False,
+        creationflags=_SUBPROCESS_CREATIONFLAGS,
     )
     if cp.returncode != 0:
         raise RuntimeError("PUBLIC_RUNTIME_TREE_UNAVAILABLE")
@@ -331,6 +334,7 @@ def _previous_owned_files(repo: Path, candidate: dict[str, Any], previous: Any) 
         ancestry = subprocess.run(
             ["git", "-C", str(repo), "merge-base", "--is-ancestor", head, candidate["source_head"]],
             capture_output=True, timeout=30, check=False,
+            creationflags=_SUBPROCESS_CREATIONFLAGS,
         )
         if ancestry.returncode != 0:
             raise ValueError("history unavailable or unrelated")
@@ -411,6 +415,7 @@ def plan_manifest_reconciliation(
             ["git", "-C", str(repo), "merge-base", "--is-ancestor",
              trusted_head, candidate_plan["source_head"]],
             capture_output=True, timeout=30, check=False,
+            creationflags=_SUBPROCESS_CREATIONFLAGS,
         )
         if ancestry.returncode != 0:
             raise RuntimeError("TRUSTED_HEAD_NOT_ANCESTOR")
@@ -517,7 +522,8 @@ def validate_stage(stage_root: Path, plan: dict[str, Any], *, strict_external: b
                 env = os.environ.copy()
                 env["CUA_VALIDATE_PATH"] = str(path)
                 cp = subprocess.run([powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
-                                    capture_output=True, text=True, timeout=30, check=False, env=env)
+                                    capture_output=True, text=True, timeout=30, check=False, env=env,
+            creationflags=_SUBPROCESS_CREATIONFLAGS,)
                 if cp.returncode != 0:
                     raise RuntimeError(f"POWERSHELL_PARSE_FAILED:{path.name}:{cp.stderr[-500:]}")
                 ps_count += 1
@@ -534,7 +540,7 @@ def validate_stage(stage_root: Path, plan: dict[str, Any], *, strict_external: b
                     node_path = "\\\\" + node_path[8:]
                 elif os.name == "nt" and node_path.startswith("\\\\?\\"):
                     node_path = node_path[4:]
-                cp = subprocess.run([node, "--check", node_path], capture_output=True, text=True, timeout=30, check=False)
+                cp = subprocess.run([node, "--check", node_path], capture_output=True, text=True, timeout=30, check=False, creationflags=_SUBPROCESS_CREATIONFLAGS)
                 if cp.returncode != 0:
                     raise RuntimeError(f"NODE_CHECK_FAILED:{path.name}:{cp.stderr[-500:]}")
                 js_count += 1
@@ -556,6 +562,7 @@ def validate_stage(stage_root: Path, plan: dict[str, Any], *, strict_external: b
             text=True,
             timeout=30,
             check=False,
+            creationflags=_SUBPROCESS_CREATIONFLAGS,
         )
         if smoke.returncode != 0:
             detail = (smoke.stderr or smoke.stdout or "").strip()[-1000:]
@@ -1418,7 +1425,7 @@ def _apply_runtime_pinned(
 ) -> dict[str, Any]:
     repo = repo.resolve()
     if require_clean:
-        cp = subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True, timeout=20, check=False)
+        cp = subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True, timeout=20, check=False, creationflags=_SUBPROCESS_CREATIONFLAGS)
         if cp.returncode != 0 or cp.stdout.strip():
             raise RuntimeError("WORKTREE_DIRTY")
     runtime_root.mkdir(parents=True, exist_ok=True)
