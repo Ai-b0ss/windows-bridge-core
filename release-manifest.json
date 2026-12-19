@@ -548,6 +548,7 @@
     "tests/test_app_catalog.py": "6a55a32eb52630585c56df9504d667d1b9c7bf0d9d225d701d20ab75b4f9a074",
     "tests/test_assistant_step_checkpoint.py": "05f13daae8f7bbb3b9fba722da4db73570cc60ac0bb1c8c980dea7ed121f8859",
     "tests/test_background_form_operations.py": "4355a64c51fe55a7601a8abe5825afaf704b89307e42f647e40c7dd099276981",
+    "tests/test_bridge_cli.py": "2db12ffe8941dfef5fa10295ce023743af60739106af6e24df45e0fe667f6842",
     "tests/test_browser_aria_link.py": "caa548e65df7a858d133c3becf82d4cb0742c4310f6e5ca10490b8ac72267bfc",
     "tests/test_browser_companion.mjs": "91afc818f86c9d5d1db84ea4fa0526f6497bbca153ed47450d86fad2448daec9",
     "tests/test_browser_observed_change.py": "e360318884294df9c34588bf3afabb784ba1840d7c1e6856763f37272864eb24",
