@@ -4,20 +4,6 @@ Eliminates ~250-350ms python.exe cold-start latency and preserves per-session
 Python variables across agent turns with zero visible console windows.
 """
 from __future__ import annotations
-import ctypes as _repl_ctypes, os as _repl_os, sys as _repl_sys
-def _ensure_repl_single_instance():
-    k32 = _repl_ctypes.windll.kernel32
-    sid = _repl_ctypes.c_uint32(0)
-    if k32.ProcessIdToSessionId(_repl_os.getpid(), _repl_ctypes.byref(sid)):
-        if sid.value > 1:
-            _repl_sys.exit(0)
-    hmutex = k32.CreateMutexW(None, False, "Global\\FF_WarmREPL_Daemon_v1")
-    if hmutex and k32.GetLastError() == 183:
-        _repl_sys.exit(0)
-    globals()["_REPL_MUTEX_HANDLE"] = hmutex
-if __name__ == "__main__":
-    _ensure_repl_single_instance()
-
 
 import contextlib
 import http.server
