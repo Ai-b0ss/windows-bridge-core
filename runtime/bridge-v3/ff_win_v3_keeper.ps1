@@ -336,7 +336,7 @@ function Test-FF3Agent {
 function Get-FF3DirectRelayProcesses {
     try {
         $runtimePattern = [regex]::Escape($relayRuntimePath)
-        return @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+        return @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction Stop | Where-Object {
             $_.Name -ieq 'node.exe' -and
             $_.CommandLine -and
             ($_.CommandLine -match $runtimePattern) -and

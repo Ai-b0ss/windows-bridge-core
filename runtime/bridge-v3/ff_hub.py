@@ -2168,7 +2168,7 @@ class Hub:
     def _close_session(self, session: dict, *, audit_event: str = "session_close", state: str = "closed") -> dict:
         held = self.store.close_session(session["session_id"], state=state, retain_kinds=RESOURCE_KINDS)
         report = self._finish_cleanup(session, held, state=state)
-        cleanup_verified = not report["errors"]
+        cleanup_verified = (not report["errors"]) and (report.get("resources_retained", 0) == 0)
         self.store.audit(
             audit_event,
             agent_id=session["agent_id"],

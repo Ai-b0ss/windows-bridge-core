@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ff-windows-bridge.local/schemas/ff-flight-ticket-v1.schema.json",
+  "title": "FF Windows Bridge Async Flight Ticket",
+  "description": "Returned by FlightController._buildTicket() when an RPC exceeds the soft synchronous window.",
+  "type": "object",
+  "required": [
+    "schema", "ok", "async_handover", "status", "flight_id", "request_id",
+    "op", "elapsed_ms", "poll_count", "note", "next_action", "cancel_action"
+  ],
+  "properties": {
+    "schema": { "const": "ff-win-v3-flight-ticket-v1" },
+    "ok": { "const": true },
+    "async_handover": { "const": true },
+    "status": {
+      "enum": ["RUNNING", "COMPLETED", "FAILED", "CANCELLED", "OUTCOME_UNKNOWN", "INTERRUPTED_BY_AGENT_RESTART"]
+    },
+    "flight_id": { "type": "string", "pattern": "^flt_[a-z0-9]+_[a-f0-9]{8}$" },
+    "request_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "op": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "elapsed_ms": { "type": "integer", "minimum": 0 },
+    "poll_count": { "type": "integer", "minimum": 0 },
+    "note": { "type": "string" },
+    "next_action": {
+      "type": "object",
+      "required": ["op", "args"],
+      "properties": {
+        "op": { "const": "__flight_poll" },
+        "args": {
+          "type": "object",
+          "required": ["flight_id", "wait_ms"],
+          "properties": {
+            "flight_id": { "type": "string", "pattern": "^flt_[a-z0-9]+_[a-f0-9]{8}$" },
+            "wait_ms": { "type": "integer", "minimum": 100, "maximum": 13500 }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "cancel_action": {
+      "type": "object",
+      "required": ["op", "args"],
+      "properties": {
+        "op": { "const": "__flight_cancel" },
+        "args": {
+          "type": "object",
+          "required": ["flight_id"],
+          "properties": {
+            "flight_id": { "type": "string", "pattern": "^flt_[a-z0-9]+_[a-f0-9]{8}$" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

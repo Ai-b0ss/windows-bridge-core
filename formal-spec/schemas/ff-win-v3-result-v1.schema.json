@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ff-windows-bridge.local/schemas/ff-win-v3-result-v1.schema.json",
+  "title": "FF Windows Bridge v3 RPC Result Envelope",
+  "description": "Standard response envelope returned by FF Windows Bridge v3 (ports 39073/39076) and wrapped by ff-mcp-v0.",
+  "type": "object",
+  "required": ["schema", "ok", "request_id", "device", "op"],
+  "properties": {
+    "schema": { "const": "ff-win-v3-result-v1" },
+    "ok": { "type": "boolean" },
+    "request_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "device": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,100}$" },
+    "op": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "duration_ms": { "type": "number", "minimum": 0 },
+    "result": { "description": "Operation-specific payload (object, array, primitive, or null)." },
+    "error": { "oneOf": [{ "type": "string" }, { "type": "object" }, { "type": "null" }] },
+    "isError": { "type": "boolean" },
+    "deduped_replay": { "type": "boolean" },
+    "reconciled": { "type": "boolean" },
+    "flight_id": { "type": "string", "pattern": "^flt_[a-z0-9]+_[a-f0-9]{8}$" },
+    "context_shield": {
+      "type": "object",
+      "required": ["triggered", "files"],
+      "properties": {
+        "triggered": { "type": "boolean" },
+        "mode": { "type": "string" },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["field", "path", "original_chars", "original_lines", "compacted_chars", "diagnostic_matches"],
+            "properties": {
+              "field": { "type": "string" },
+              "path": { "type": "string" },
+              "original_chars": { "type": "integer", "minimum": 0 },
+              "original_lines": { "type": "integer", "minimum": 0 },
+              "compacted_chars": { "type": "integer", "minimum": 0 },
+              "diagnostic_matches": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "ok": { "const": false } }, "required": ["ok"] },
+      "then": { "anyOf": [{ "required": ["error"] }, { "required": ["result"] }] }
+    }
+  ],
+  "additionalProperties": true
+}

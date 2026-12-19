@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ff-windows-bridge.local/schemas/ff-chat-permission-v1.schema.json",
+  "title": "FF Windows Bridge Owner Chat Permission Config",
+  "description": "Local-only owner opt-in config at <BRIDGE_ROOT>\\state\\chat-permission.json.",
+  "type": "object",
+  "required": ["schema", "enabled"],
+  "properties": {
+    "schema": { "const": "ff-chat-permission-v1" },
+    "enabled": { "type": "boolean" },
+    "max_ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 86400, "default": 7200 },
+    "owner_opt_in_until": { "type": ["integer", "null"], "minimum": 0 }
+  },
+  "additionalProperties": false
+}
