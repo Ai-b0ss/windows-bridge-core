@@ -363,8 +363,11 @@ function checkUrl(raw) {
   let parsed;
   try { parsed = new URL(String(raw)); }
   catch { throw new ManagedError('URL_INVALID', 'give a complete http(s) URL', {url: raw}); }
-  if (!['http:', 'https:'].includes(parsed.protocol) && parsed.href !== 'about:blank') {
-    throw new ManagedError('URL_SCHEME_FORBIDDEN', 'only http(s) pages are automated', {scheme: parsed.protocol});
+  if (!['http:', 'https:', 'chrome:', 'chrome-extension:'].includes(parsed.protocol) && parsed.href !== 'about:blank') {
+    throw new ManagedError('URL_SCHEME_FORBIDDEN', 'only http(s), chrome, chrome-extension, and about:blank pages are automated', {scheme: parsed.protocol});
+  }
+  if (['chrome:', 'chrome-extension:'].includes(parsed.protocol) && !parsed.hostname) {
+    throw new ManagedError('URL_INVALID', 'chrome URL must include a hostname', {url: raw});
   }
   return parsed.href;
 }

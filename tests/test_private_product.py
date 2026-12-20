@@ -9,9 +9,14 @@ class BrokerContracts(unittest.TestCase):
     def test_external_paths_and_unsafe_urls_fail_before_io(self):
         for value in ('../secret','C:/secret','a\\b','..','a..b','NUL.txt','com1','file.','',None):
             with self.subTest(value=value),self.assertRaises(PrivateBrowserError):safe_name(value)
-        for value in ('file:///C:/secret','javascript:alert(1)','http://user:pass@example.com','http://[invalid',None):
+        for value in ('file:///C:/secret','javascript:alert(1)','http://user:pass@example.com','http://[invalid','chrome://',None):
             with self.subTest(value=value),self.assertRaises(PrivateBrowserError):valid_url(value)
         self.assertEqual(valid_url('https://example.com/path'),'https://example.com/path')
+        self.assertEqual(valid_url('chrome://extensions'),'chrome://extensions')
+        self.assertEqual(
+            valid_url('chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/popup.html'),
+            'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/popup.html',
+        )
     def test_postcondition_and_stale_ref_denied_before_effect(self):
         b=PrivateBrowser.__new__(PrivateBrowser);b.snapshots={'tab':'current'};b.page=Mock();b.send=Mock();b.evaluate=Mock()
         with self.assertRaisesRegex(PrivateBrowserError,'PRIVATE_POSTCONDITION_REQUIRED'):

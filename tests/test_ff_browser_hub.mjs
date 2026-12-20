@@ -223,6 +223,12 @@ test('invalid capacities fail closed', () => {
 
 test('unsupported URLs are refused before connecting or opening a page', async () => {
   const f = fixture();
+  assert.equal(BrowserHub.checkUrl('chrome://extensions'), 'chrome://extensions');
+  assert.equal(
+    BrowserHub.checkUrl('chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/popup.html'),
+    'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/popup.html',
+  );
+  assert.throws(() => BrowserHub.checkUrl('chrome://'), code('URL_INVALID'));
   await assert.rejects(f.hub.tabOpen({owner: 'a', url: 'file:///private'}), code('URL_SCHEME_FORBIDDEN'));
   assert.equal(f.connects, 0);
   assert.equal(f.hub.tabList({owner: 'a'}).tabs.length, 0);

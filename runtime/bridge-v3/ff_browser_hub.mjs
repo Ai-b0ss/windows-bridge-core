@@ -544,7 +544,7 @@ export class BrowserHub {
         const source = await chrome.tabs.get(matches[0].tabId);
         if (source.windowId !== seedTab.windowId || source.id === seedTab.id || source.active !== false ||
             source.groupId === seedTab.groupId ||
-            !/^(https?:|about:blank)/.test(source.url || ''))
+            !/^(https?:|chrome:|chrome-extension:|about:blank)/.test(source.url || ''))
           return false;
         // The official extension refuses a tab held by another client; also
         // explicitly reject it *before* changing the tab's group.
@@ -853,8 +853,10 @@ export class BrowserHub {
   static checkUrl(url) {
     let parsed;
     try { parsed = new URL(String(url)); } catch { throw new HubError('URL_INVALID', 'not an absolute URL'); }
-    if (!['http:', 'https:'].includes(parsed.protocol) && parsed.href !== 'about:blank')
-      throw new HubError('URL_SCHEME_FORBIDDEN', 'only http(s) pages are automated', {scheme: parsed.protocol});
+    if (!['http:', 'https:', 'chrome:', 'chrome-extension:'].includes(parsed.protocol) && parsed.href !== 'about:blank')
+      throw new HubError('URL_SCHEME_FORBIDDEN', 'only http(s), chrome, chrome-extension, and about:blank pages are automated', {scheme: parsed.protocol});
+    if (['chrome:', 'chrome-extension:'].includes(parsed.protocol) && !parsed.hostname)
+      throw new HubError('URL_INVALID', 'chrome URL must include a hostname');
     return parsed.href;
   }
 

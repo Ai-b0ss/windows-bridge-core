@@ -335,11 +335,14 @@ def valid_url(url: Any) -> str:
     except ValueError:
         raise OwnerChromeSecondaryError("URL_INVALID", "malformed URL", attempted=False) from None
     if url != "about:blank" and (
-        parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password
+        parsed.scheme not in {"http", "https", "chrome", "chrome-extension"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
     ):
         raise OwnerChromeSecondaryError(
             "URL_SCHEME_FORBIDDEN",
-            "only http(s) and about:blank URLs are allowed",
+            "only http(s), chrome, chrome-extension, and about:blank URLs are allowed",
             attempted=False,
         )
     return url

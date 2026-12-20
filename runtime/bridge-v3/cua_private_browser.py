@@ -47,7 +47,12 @@ def valid_url(url):
         p = urlsplit(url)
     except ValueError:
         raise PrivateBrowserError("PRIVATE_URL_INVALID", attempted=False) from None
-    if url != "about:blank" and (p.scheme not in {"http", "https"} or not p.hostname or p.username or p.password):
+    if url != "about:blank" and (
+        p.scheme not in {"http", "https", "chrome", "chrome-extension"}
+        or not p.hostname
+        or p.username
+        or p.password
+    ):
         raise PrivateBrowserError("PRIVATE_URL_INVALID", attempted=False)
     return url
 

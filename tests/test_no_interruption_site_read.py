@@ -825,12 +825,20 @@ class NoInterruptionSiteReadTests(unittest.TestCase):
             self.assertEqual(cdp_srv.ws_requests, [])
 
             # 6. Forbidden / mutating / malformed args fail closed before anything runs
+            self.assertEqual(
+                routes_mod.validate_site_read_url("chrome://extensions"),
+                ("chrome://extensions", "extensions"),
+            )
+            self.assertEqual(
+                routes_mod.validate_site_read_url("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/popup.html"),
+                ("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/popup.html", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            )
             for bad_args, expected_code in (
                 ({"url": ""}, "SITE_URL_REQUIRED"),
                 ({"url": "about:blank"}, "URL_SCHEME_FORBIDDEN"),
-                ({"url": "chrome://settings"}, "URL_SCHEME_FORBIDDEN"),
                 ({"url": "file:///C:/Windows/win.ini"}, "URL_SCHEME_FORBIDDEN"),
                 ({"url": "javascript:alert(1)"}, "URL_SCHEME_FORBIDDEN"),
+                ({"url": "chrome://"}, "URL_INVALID"),
                 ({"url": "https://user:pass@portal.example.test/"}, "URL_INVALID"),
                 ({"url": target_url, "visibility": "background_tab", "strict_invisibility": True}, "ARGS_INVALID"),
                 ({"url": target_url, "visibility": "strict_invisible", "strict_invisibility": False}, "ARGS_INVALID"),

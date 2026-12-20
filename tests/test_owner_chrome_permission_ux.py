@@ -729,9 +729,15 @@ class OwnerChromePermissionUXTests(unittest.TestCase):
             self.assertIn("separate from Chrome's native remote debugging confirmation dialog", desc["about"])
 
             # 2. Forbidden schemes & unsupported commands fail BEFORE _permit (zero bogus pending requests!)
+            self.assertEqual(owner_secondary.valid_url("chrome://extensions"), "chrome://extensions")
+            self.assertEqual(owner_secondary.valid_url("chrome://settings"), "chrome://settings")
+            self.assertEqual(
+                owner_secondary.valid_url("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/popup.html"),
+                "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/popup.html",
+            )
             sess = hub.dispatch({"op": "session_open", "args": {"agent_id": "mcp-agent", "task_id": "t-check"}})
             auth = {"session_id": sess["session_id"], "session_secret": sess["session_secret"]}
-            for bad_url in ("chrome://settings", "file:///C:/Windows/win.ini", "javascript:alert(1)"):
+            for bad_url in ("file:///C:/Windows/win.ini", "javascript:alert(1)", "data:text/html,hi", "chrome://"):
                 with self.assertRaises(HubError) as serr:
                     hub.dispatch({
                         **auth,

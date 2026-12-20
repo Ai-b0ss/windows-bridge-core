@@ -458,10 +458,10 @@ def validate_site_read_url(url: Any) -> tuple[str, str]:
         parsed = urllib.parse.urlsplit(cleaned)
     except ValueError:
         raise HubError("URL_INVALID", "malformed site URL", execution_started=False) from None
-    if parsed.scheme.lower() not in {"http", "https"}:
+    if parsed.scheme.lower() not in {"http", "https", "chrome", "chrome-extension"}:
         raise HubError(
             "URL_SCHEME_FORBIDDEN",
-            "only concrete http(s) URLs are supported for the read-only site workflow (about:blank and internal schemes are forbidden)",
+            "only concrete http(s), chrome, and chrome-extension URLs are supported for the read-only site workflow",
             scheme=parsed.scheme,
             execution_started=False,
         )
