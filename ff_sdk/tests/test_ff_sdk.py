@@ -52,6 +52,14 @@ class _MockBridgeServer:
                     resp = {"ok": True, "result": {"windows": [{"title": "VS Code", "hwnd": 101}]}}
                 elif op == "fail_op":
                     resp = {"ok": False, "error": {"code": "BOOM", "message": "simulated failure"}}
+                elif op == "flat_fail_op":
+                    resp = {
+                        "schema": "ff-win-v3-result-v1",
+                        "ok": False,
+                        "error_code": "INTERACTIVE_SESSION_REQUIRED",
+                        "message": "INTERACTIVE_SESSION_REQUIRED",
+                        "details": {"execution_context": "background"},
+                    }
                 elif op == "hub":
                     hop = args.get("op")
                     hargs = args.get("args") or {}
@@ -289,6 +297,37 @@ class TestFFSDK(unittest.TestCase):
         self.assertIsInstance(b["core_ping_ms"], float)
         self.assertIsInstance(b["gui_mode_ms"], float)
         self.assertIsInstance(b["files_ls_ms"], float)
+
+    def test_10_flat_v3_error_and_non_sticky_fallback(self) -> None:
+        from unittest import mock
+        import ff_sdk.core as core_mod
+
+        with self.assertRaises(FFBridgeError) as ctx:
+            self.core.rpc("flat_fail_op")
+        self.assertEqual(ctx.exception.code, "INTERACTIVE_SESSION_REQUIRED")
+        self.assertIn("INTERACTIVE_SESSION_REQUIRED", ctx.exception.message)
+        self.assertNotIn("{}", str(ctx.exception))
+
+        # Simulate primary port down briefly -> fallback answers non-interactive op -> primary recovers.
+        # Interactive ops (hub) must NEVER route to background fallback port, and primary port must stay primary.
+        bg_srv = _MockBridgeServer(expected_key="test-secret-key")
+        bg_srv.start()
+        try:
+            with mock.patch.object(core_mod, "DEFAULT_BRIDGE_PORT", 1), \
+                 mock.patch.object(core_mod, "FALLBACK_BRIDGE_PORTS", (1, bg_srv.port)):
+                auto_core = FFBridgeCore(secret="test-secret-key", timeout=2.0)
+                # Non-interactive op falls back temporarily without mutating primary base_url
+                res = auto_core.ping()
+                self.assertTrue(res["pong"])
+                self.assertEqual(auto_core.base_url, "http://127.0.0.1:1")
+                # Interactive op ('hub') must NOT hit background fallback port
+                bg_srv.calls.clear()
+                with self.assertRaises(FFBridgeError) as hub_ctx:
+                    auto_core.rpc("hub", {"op": "capabilities", "args": {}})
+                self.assertEqual(hub_ctx.exception.code, "BRIDGE_UNREACHABLE")
+                self.assertEqual(bg_srv.calls, [])
+        finally:
+            bg_srv.stop()
 
 
 if __name__ == "__main__":

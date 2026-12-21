@@ -21,9 +21,12 @@ from typing import Any, Callable
 SESSION_TTL_SECONDS = 180.0
 ORPHAN_TTL_SECONDS = 1800.0
 JOURNAL_KEEP_SECONDS = 3 * 86400.0
+JOURNAL_UNKNOWN_KEEP_SECONDS = 7 * 86400.0
 JOURNAL_KEEP_ROWS = 10000
 MAX_JOURNAL_RESPONSE_BYTES = 256 * 1024
 AUDIT_KEEP_ROWS = 50000
+AUDIT_KEEP_SECONDS = 7 * 86400.0
+SESSION_ARCHIVE_KEEP_SECONDS = 7 * 86400.0
 
 _JOURNAL_PRIVATE_KEYS = frozenset({
     "session_secret", "resume_token", "_gateway_attestation",
@@ -714,6 +717,10 @@ class HubStore:
             journal = self._db.execute("DELETE FROM journal WHERE state IN ('completed','failed') AND finished_at<?",
                                        (now - JOURNAL_KEEP_SECONDS,)).rowcount
             journal += self._db.execute(
+                "DELETE FROM journal WHERE state != 'started' AND COALESCE(finished_at, started_at)<?",
+                (now - JOURNAL_UNKNOWN_KEEP_SECONDS,),
+            ).rowcount
+            journal += self._db.execute(
                 "DELETE FROM journal WHERE state IN ('completed','failed') AND request_key NOT IN ("
                 "SELECT request_key FROM journal WHERE state IN ('completed','failed') "
                 "ORDER BY COALESCE(finished_at, started_at) DESC LIMIT ?)",
@@ -721,16 +728,27 @@ class HubStore:
             ).rowcount
             released = self._db.execute("DELETE FROM resources WHERE state='released' AND released_at<?",
                                         (now - JOURNAL_KEEP_SECONDS,)).rowcount
+            sessions_pruned = self._db.execute(
+                "DELETE FROM sessions WHERE state != 'active' AND COALESCE(closed_at, last_seen_at)<?",
+                (now - SESSION_ARCHIVE_KEEP_SECONDS,),
+            ).rowcount
             perm_expired = self._db.execute("UPDATE permission_requests SET state='expired' WHERE state='pending' AND at<?",
                                             (now - 86400,)).rowcount
+            audit = self._db.execute("DELETE FROM audit WHERE at<?", (now - AUDIT_KEEP_SECONDS,)).rowcount
             top = self._db.execute("SELECT MAX(id) FROM audit").fetchone()[0] or 0
-            audit = self._db.execute("DELETE FROM audit WHERE id<=?", (top - AUDIT_KEEP_ROWS,)).rowcount
+            audit += self._db.execute("DELETE FROM audit WHERE id<=?", (top - AUDIT_KEEP_ROWS,)).rowcount
             auto_vac = self._db.execute("PRAGMA auto_vacuum").fetchone()[0]
             freelist = self._db.execute("PRAGMA freelist_count").fetchone()[0]
             if auto_vac == 2 and freelist > 0:
-                self._db.execute("PRAGMA incremental_vacuum(8192)")
+                self._db.execute("PRAGMA incremental_vacuum(8192)").fetchall()
             elif freelist > 16384:
                 self._db.execute("PRAGMA auto_vacuum=INCREMENTAL")
                 self._db.execute("VACUUM")
             self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        return {"journal_rows_removed": journal, "resource_rows_removed": released, "audit_rows_removed": audit, "permission_requests_expired": perm_expired}
+        return {
+            "journal_rows_removed": journal,
+            "resource_rows_removed": released,
+            "session_rows_removed": sessions_pruned,
+            "audit_rows_removed": audit,
+            "permission_requests_expired": perm_expired,
+        }

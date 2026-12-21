@@ -1,18 +1,17 @@
 """Client for the Persistent Warm Python REPL Daemon (`ff.repl`)."""
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import socket
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .core import FFBridgeError
+from .errors import FFBridgeError
 from .repl_daemon import DEFAULT_PORT
-from .shell import ShellClient
 
 
 class ReplClient:
@@ -32,8 +31,15 @@ class ReplClient:
         self.port = port or int(os.environ.get("FF_REPL_PORT", str(DEFAULT_PORT)))
         self.base_url = f"http://127.0.0.1:{self.port}"
         self._token = token
-        self.shell = shell or ShellClient()
+        self._shell = shell
         self.timeout = float(timeout)
+
+    @property
+    def shell(self) -> Any:
+        if self._shell is None:
+            from .shell import ShellClient
+            self._shell = ShellClient()
+        return self._shell
 
     @property
     def _auth_token(self) -> str:
@@ -46,19 +52,36 @@ class ReplClient:
         return self._token
 
     def _request(self, method: str, path: str, body: dict[str, Any] | None = None, timeout: float | None = None) -> dict[str, Any]:
-        data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
-        headers = {"Authorization": f"Bearer {self._auth_token}"}
-        if data is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else b""
+        headers = {
+            "Authorization": f"Bearer {self._auth_token}",
+            "Connection": "close",
+        }
+        if body is not None:
             headers["Content-Type"] = "application/json; charset=utf-8"
-        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout or self.timeout)
         try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            raw = exc.read().decode("utf-8", errors="replace")
-            raise FFBridgeError(f"REPL_HTTP_{exc.code}", raw[:300], status=exc.code) from None
-        except urllib.error.URLError as exc:
-            raise FFBridgeError("REPL_UNREACHABLE", str(exc.reason)) from None
+            conn.connect()
+            if conn.sock is not None:
+                try:
+                    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+            conn.request(method, path, body=data if body is not None else None, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            if resp.status >= 400:
+                raise FFBridgeError(f"REPL_HTTP_{resp.status}", raw[:300], status=resp.status)
+            return json.loads(raw)
+        except FFBridgeError:
+            raise
+        except Exception as exc:
+            raise FFBridgeError("REPL_UNREACHABLE", str(exc)) from None
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def is_running(self) -> bool:
         try:
@@ -98,11 +121,15 @@ class ReplClient:
     ) -> dict[str, Any]:
         if auto_start and not self.is_running():
             self.ensure_running()
+        payload: dict[str, Any] = {"code": code, "session_id": session_id, "reset": reset}
+        if timeout is not None:
+            payload["timeout_seconds"] = float(timeout)
+        http_timeout = (float(timeout) + 5.0) if timeout is not None else None
         return self._request(
             "POST",
             "/eval",
-            {"code": code, "session_id": session_id, "reset": reset},
-            timeout=timeout,
+            payload,
+            timeout=http_timeout,
         )
 
     def sessions(self) -> list[dict[str, Any]]:

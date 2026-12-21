@@ -168,6 +168,25 @@ def run_scoped_code(argv, *, cwd, env, timeout, agent_job, cleanup_on_success=Fa
             require(proc._api.SetInformationJobObject(proc._job, 9, C.byref(limits), C.sizeof(limits)),
                     "OWNED_JOB_RELEASE_FAILED")
         return code, bytes(tails[0]), bytes(tails[1])
+    except subprocess.TimeoutExpired as exc:
+        proc.terminate_tree()
+        for reader in readers:
+            reader.join(.5)
+        def _slice_tail(buf: bytearray, limit: int = 16384) -> bytes:
+            if len(buf) <= limit:
+                return bytes(buf)
+            chunk = bytearray(buf[-limit:])
+            for _ in range(3):
+                if chunk and 0x80 <= chunk[0] <= 0xbf:
+                    del chunk[0]
+                else:
+                    break
+            return bytes(chunk)
+        if exc.output is None:
+            exc.output = _slice_tail(tails[0], 16384)
+        if exc.stderr is None:
+            exc.stderr = _slice_tail(tails[1], 16384)
+        raise
     except BaseException:
         proc.terminate_tree()
         for reader in readers:

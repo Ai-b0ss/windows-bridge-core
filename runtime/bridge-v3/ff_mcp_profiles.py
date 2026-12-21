@@ -24,6 +24,8 @@ THIN_KERNEL_OPS: tuple[str, ...] = (
     "ping",
     "capabilities",
     "run_code",
+    "repl_eval",
+    "index_search",
     "hub",
     "read_file",
     "write_file",

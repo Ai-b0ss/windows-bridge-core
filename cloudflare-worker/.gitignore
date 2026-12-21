@@ -3,3 +3,6 @@ node_modules/
 wrangler.jsonc
 .dev.vars
 agent/cf-agent-settings.json
+.build/
+.dev.vars.*
+wrangler.toml

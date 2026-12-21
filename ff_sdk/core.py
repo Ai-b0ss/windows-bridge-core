@@ -12,23 +12,44 @@ from typing import Any
 
 DEFAULT_BRIDGE_PORT = 39073
 FALLBACK_BRIDGE_PORTS = (39073, 39075)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_INTERACTIVE_ONLY_OPS = frozenset({
+    "hub",
+    "gui_list_windows",
+    "gui_mouse",
+    "gui_keyboard",
+    "gui_focus_window",
+    "gui_action_sequence",
+    "set_desktop_mode",
+    "desktop_mode_status",
+    "computer_use",
+})
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-class FFBridgeError(RuntimeError):
-    """Structured error raised by ff_sdk operations."""
+def _extract_bridge_error(parsed: dict[str, Any], default_code: str, default_msg: str) -> tuple[str, str]:
+    """Extract (code, message) from both nested `error:{code,message}` and flat `ff-win-v3-result-v1` envelopes."""
+    err = parsed.get("error")
+    if isinstance(err, dict) and err:
+        code = str(err.get("code") or parsed.get("error_code") or default_code)
+        msg = str(err.get("message") or parsed.get("message") or json.dumps(err, ensure_ascii=True))
+        return code, msg
+    if err and not isinstance(err, dict):
+        code = str(parsed.get("error_code") or default_code)
+        return code, str(err)
+    top_code = parsed.get("error_code")
+    top_msg = parsed.get("message")
+    if top_code or top_msg:
+        code = str(top_code or default_code)
+        msg = str(top_msg or top_code or default_msg)
+        details = parsed.get("details")
+        if isinstance(details, dict) and details and msg == code:
+            msg = f"{msg} ({json.dumps(details, ensure_ascii=True)})"
+        return code, msg
+    return default_code, default_msg
 
-    def __init__(
-        self,
-        code: str,
-        message: str,
-        payload: dict[str, Any] | None = None,
-        status: int | None = None,
-    ) -> None:
-        super().__init__(f"{code}: {message}")
-        self.code = code
-        self.message = message
-        self.payload = payload or {}
-        self.status = status
+
+from .errors import FFBridgeError
 
 
 def _default_secret_path() -> Path:
@@ -102,13 +123,20 @@ class FFBridgeCore:
             "args": args if args is not None else {},
         }
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        candidate_urls = [self.base_url]
-        if not self._explicit_endpoint:
-            for alt_port in FALLBACK_BRIDGE_PORTS:
-                alt_url = f"http://{self._host}:{alt_port}"
-                if alt_url not in candidate_urls:
-                    candidate_urls.append(alt_url)
+        if self._explicit_endpoint:
+            candidate_urls = [self.base_url]
+        else:
+            # Always try primary interactive bridge (:39073) first so a transient restart
+            # can NEVER permanently pin a long-lived daemon onto background port :39075.
+            primary_url = f"http://{self._host}:{DEFAULT_BRIDGE_PORT}"
+            candidate_urls = [primary_url]
+            if op not in _INTERACTIVE_ONLY_OPS:
+                for alt_port in FALLBACK_BRIDGE_PORTS:
+                    alt_url = f"http://{self._host}:{alt_port}"
+                    if alt_url not in candidate_urls:
+                        candidate_urls.append(alt_url)
 
+        opener = _NO_PROXY_OPENER.open if self._host in _LOOPBACK_HOSTS else urllib.request.urlopen
         last_url_exc: urllib.error.URLError | None = None
         for idx, base_url in enumerate(candidate_urls):
             req = urllib.request.Request(
@@ -121,18 +149,14 @@ class FFBridgeCore:
                 },
             )
             try:
-                with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
-                    if base_url != self.base_url:
-                        self.base_url = base_url
+                with opener(req, timeout=timeout or self.timeout) as resp:
                     return json.loads(resp.read().decode("utf-8-sig"))
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode("utf-8", errors="replace")
                 try:
                     parsed = json.loads(body)
-                    err = parsed.get("error") or {}
-                    code = err.get("code") if isinstance(err, dict) else f"HTTP_{exc.code}"
-                    msg = err.get("message") if isinstance(err, dict) else str(err or body[:500])
-                    raise FFBridgeError(str(code or f"HTTP_{exc.code}"), str(msg), parsed, status=exc.code) from None
+                    code, msg = _extract_bridge_error(parsed, f"HTTP_{exc.code}", body[:500])
+                    raise FFBridgeError(code, msg, parsed, status=exc.code) from None
                 except FFBridgeError:
                     raise
                 except Exception:
@@ -154,13 +178,7 @@ class FFBridgeCore:
         """Execute a Bridge v3 /rpc call and unwrap `result`, raising FFBridgeError on `ok=False`."""
         env = self.rpc_raw(op, args, timeout=timeout, task_id=task_id)
         if not env.get("ok"):
-            err = env.get("error") or {}
-            if isinstance(err, dict):
-                code = str(err.get("code") or "BRIDGE_RPC_ERROR")
-                msg = str(err.get("message") or json.dumps(err, ensure_ascii=True))
-            else:
-                code = "BRIDGE_RPC_ERROR"
-                msg = str(err or "Unknown bridge error")
+            code, msg = _extract_bridge_error(env, "BRIDGE_RPC_ERROR", "Unknown bridge error")
             raise FFBridgeError(code, msg, env)
         return env.get("result")
 
