@@ -52,23 +52,23 @@ def __getattr__(name: str) -> Any:
     return val
 
 
-_HELP_OVERVIEW = """ff_sdk v4.2.0 — FreeHand Workstation SDK (<YOUR_WINDOWS_HOSTNAME>, 0 external deps)
+_HELP_OVERVIEW = """ff_sdk v4.2.0 — FreeHand Workstation SDK (0 external deps)
 
-Modules on singleton `ff` (lazy-loaded):
-  ff.repl   Warm Persistent Python REPL (:39086, ~1ms eval): .eval(code, session_id='default'), .status(), .sessions(), .reset()
-  ff.index  Local SQLite FTS5 code index (<10ms): .build([roots]), .search(q, limit=20), .stats()
-  ff.dev    Transactional code editing & AST outline: .apply_and_verify(edits, verify_cmd, rollback_on_fail=True), .inspect_outline(path)
-  ff.core   Local Bridge RPC (:39073): .ping(), .rpc(op, args), .batch(calls), .capabilities(profile='thin'), .usage_stats()
-  ff.hub    Universal Hub loopback: with ff.hub.session() as s: s.route_plan(), s.call(op, args), s.app_*()
-  ff.chrome Hidden Owner Chrome + ARIA distillation: with ff.chrome.session() as c: c.open(), c.observe_compact(), c.act(), c.close_tab()
-  ff.files  Atomic files & ripgrep: .read(p), .write(p, txt), .patch(p, old, new, expected_sha256=...), .search(q, p), .ls(p)
-  ff.git    Git & GitHub CLI: .status(repo), .log(repo), .diff_stat(repo), .pr_status(repo, pr), .repos()
-  ff.tg     Telegram Bridge v2 (:39085): .status(), .dialogs(), .messages(), .sql(q), .batch(), .transcribe(), .events(), .mtproto()
-  ff.drive  Google Drive Direct (5 TB, 0 cache): .about(), .upload(), .stream_bytes(), .lsjson(), .disk_free_gb()
-  ff.shell  Zero-Console & Job Objects: .run(cmd), .run_sandboxed(cmd, max_memory_mb=512), .ps(script), .launch_detached(cmd)
-  ff.gui    Fail-closed Desktop guard: .desktop_mode(), .is_dedicated(), .require_dedicated(), .windows()
-  ff.events Unified push/event poll: .poll(after_tg_seq=0)
-  ff.media  Zero-limit DriveFS media staging (_MediaBridge): .stage(path), .stage_tg(chat, msg_id), .cleanup()
+Modules on `ff` (lazy-loaded):
+  ff.repl   Warm Python REPL (:39086, ~1ms): .eval(code, session_id), .status(), .sessions(), .reset()
+  ff.index  SQLite FTS5 index (<10ms): .build([roots]), .search(q, limit=20), .stats()
+  ff.dev    Transactional edit & AST: .apply_and_verify(edits, verify_cmd), .inspect_outline(path)
+  ff.core   Bridge RPC (:39073): .ping(), .rpc(op, args), .batch(calls), .capabilities('thin')
+  ff.hub    Universal Hub: with ff.hub.session() as s: s.route_plan(), s.call(op, args)
+  ff.chrome Hidden Chrome + ARIA: with ff.chrome.session() as c: c.open(), c.observe_compact(), c.act()
+  ff.files  Atomic files & rg: .read(p), .write(p, txt), .patch(p, old, new), .search(q, p), .ls(p)
+  ff.git    Git & gh CLI: .status(repo), .log(repo), .diff_stat(repo), .pr_status(repo, pr), .repos()
+  ff.tg     Telegram Bridge (:39085): .status(), .dialogs(), .messages(), .sql(q), .batch(), .transcribe()
+  ff.drive  Drive Direct (5 TB): .about(), .upload(), .stream_bytes(), .lsjson(), .disk_free_gb()
+  ff.shell  Zero-Console & Jobs: .run(cmd), .run_sandboxed(cmd, max_memory_mb=512), .ps(script)
+  ff.gui    Desktop guard: .desktop_mode(), .is_dedicated(), .require_dedicated(), .windows()
+  ff.events Event poll: .poll(after_tg_seq=0)
+  ff.media  DriveFS media staging: .stage(path), .stage_tg(chat, msg_id), .cleanup()
 
 Helpers: ff.bench(), ff.help("<module>")."""
 
