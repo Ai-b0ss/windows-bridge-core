@@ -1597,6 +1597,7 @@ def _ripgrep_search(
         argv,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     items: queue.Queue[bytes | None] = queue.Queue()
     nonfatal_error_count = 0
@@ -1703,12 +1704,13 @@ def op_search_code(args: dict[str, Any]) -> dict[str, Any]:
     max_results = min(max(int(args.get("max_results", 200)), 1), 1000)
     literal = bool(args.get("literal", True))
     case_sensitive = bool(args.get("case_sensitive", False))
+    respect_ignore = bool(args.get("respect_ignore", True))
     timeout_seconds = min(max(int(args.get("timeout_seconds", 30)), 1), 120)
     rg = _find_ripgrep()
     if rg:
         argv = [
             rg, "--line-number", "--no-heading", "--color", "never", "--no-config",
-            "--hidden", "--no-ignore", "--max-filesize", str(MAX_INLINE_BYTES),
+            "--hidden", "--max-filesize", str(MAX_INLINE_BYTES),
             "--glob", "!**/bridge-v3/secret",
             "--glob", "!**/state/hub/*.key",
             "--glob", "!**/state/hub/gateway-sessions/**",
@@ -1718,6 +1720,15 @@ def op_search_code(args: dict[str, Any]) -> dict[str, Any]:
             "--glob", "!**/state/cf-flight-controller/**",
             "--glob", "!**/state/task-authority/**",
         ]
+        if respect_ignore:
+            argv += [
+                "--glob", "!**/node_modules/**",
+                "--glob", "!**/.git/**",
+                "--glob", "!**/.venv/**",
+                "--glob", "!**/__pycache__/**",
+            ]
+        else:
+            argv.append("--no-ignore")
         if literal:
             argv.append("-F")
         if not case_sensitive:
@@ -1753,9 +1764,14 @@ def op_search_code(args: dict[str, Any]) -> dict[str, Any]:
     if root.is_file():
         paths = [root]
     else:
+        _skip_dirs = frozenset({"node_modules", ".git", ".venv", "__pycache__"})
         def _walk_safe():
             for base, dirs, files in os.walk(root):
-                dirs[:] = [d for d in dirs if not is_protected_secret_path(Path(base) / d)]
+                dirs[:] = [
+                    d for d in dirs
+                    if (not respect_ignore or d not in _skip_dirs)
+                    and not is_protected_secret_path(Path(base) / d)
+                ]
                 for name in files:
                     candidate = Path(base) / name
                     if not is_protected_secret_path(candidate):
@@ -1825,7 +1841,7 @@ def op_run_code(args: dict[str, Any]) -> dict[str, Any]:
     blocked = code_blocked(language, code)
     if blocked:
         raise RPCError("CODE_BLOCKED", details={"match": blocked})
-    timeout = min(max(int(args.get("timeout_seconds", 30)), 1), 300)
+    timeout = min(max(int(args.get("timeout_seconds", 90)), 1), 300)
     if language in {"python", "py"}:
         executable = sys.executable
         argv = [executable, "-c", code]
@@ -1883,6 +1899,188 @@ def op_run_code(args: dict[str, Any]) -> dict[str, Any]:
         "stdout": clean_out,
         "stderr": clean_err,
     }
+
+
+def _repl_request(
+    method: str,
+    path: str,
+    body: dict[str, Any] | None = None,
+    *,
+    port: int = 39086,
+    timeout: float = 35.0,
+) -> dict[str, Any]:
+    import http.client as _hc
+    state_dir = Path(r"K:\AgentInfra\ff_sdk\state")
+    tok_file = state_dir / "repl_token.txt"
+    if not tok_file.is_file():
+        raise RPCError("REPL_TOKEN_MISSING", details={"path": str(tok_file)})
+    token = tok_file.read_text(encoding="ascii").strip()
+    raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    headers = {"Authorization": f"Bearer {token}", "Connection": "close"}
+    if raw_body is not None:
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    conn = _hc.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.connect()
+        if conn.sock is not None:
+            try:
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+        conn.request(method, path, body=raw_body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        if resp.status >= 400 and resp.status != 503:
+            raise RPCError("REPL_HTTP_ERROR", details={"status": resp.status, "body": raw[:300]})
+        return json.loads(raw)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _ensure_repl_daemon_running(port: int = 39086, wait_s: float = 5.0) -> None:
+    try:
+        st = _repl_request("GET", "/health", port=port, timeout=1.5)
+        if st.get("ok"):
+            return
+    except Exception:
+        pass
+    daemon_script = Path(r"K:\AgentInfra\ff_sdk\repl_daemon.py")
+    if not daemon_script.is_file():
+        raise RPCError("REPL_DAEMON_MISSING", details={"path": str(daemon_script)})
+    py = Path(sys.executable)
+    pyw = py.parent / "pythonw.exe"
+    launcher = str(pyw if (os.name == "nt" and pyw.is_file()) else py)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen(
+        [launcher, str(daemon_script)],
+        cwd=str(daemon_script.parent),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags if os.name == "nt" else 0,
+    )
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        time.sleep(0.2)
+        try:
+            st = _repl_request("GET", "/health", port=port, timeout=1.5)
+            if st.get("ok"):
+                return
+        except Exception:
+            pass
+    raise RPCError("REPL_UNREACHABLE", details={"port": port})
+
+
+def op_repl_eval(args: dict[str, Any]) -> dict[str, Any]:
+    code = args.get("code")
+    if not isinstance(code, str) or not code.strip():
+        raise RPCError("CODE_INVALID")
+    blocked = code_blocked("python", code)
+    if blocked:
+        raise RPCError("CODE_BLOCKED", details={"match": blocked})
+    session_id = str(args.get("session_id") or "default").strip()[:64] or "default"
+    reset = bool(args.get("reset", False))
+    try:
+        timeout_seconds = min(max(float(args.get("timeout_seconds", 30.0)), 0.5), 300.0)
+    except (TypeError, ValueError):
+        timeout_seconds = 30.0
+    port = int(os.environ.get("FF_REPL_PORT", "39086"))
+    payload = {
+        "code": code,
+        "session_id": session_id,
+        "reset": reset,
+        "timeout_seconds": timeout_seconds,
+    }
+    try:
+        res = _repl_request("POST", "/eval", payload, port=port, timeout=timeout_seconds + 6.0)
+    except RPCError:
+        raise
+    except Exception:
+        _ensure_repl_daemon_running(port=port, wait_s=5.0)
+        try:
+            res = _repl_request("POST", "/eval", payload, port=port, timeout=timeout_seconds + 6.0)
+        except Exception as exc:
+            raise RPCError("REPL_UNREACHABLE", details={"error": type(exc).__name__}) from exc
+
+    raw_out = str(res.get("stdout") or "")[-500_000:]
+    raw_err = str(res.get("stderr") or "")[-500_000:]
+    try:
+        from ff_win_v3_security import scrub_text as _scrub_repl
+        clean_out = _scrub_repl(raw_out, STATE.secret)
+        clean_err = _scrub_repl(raw_err, STATE.secret)
+    except Exception:
+        clean_out = _scrub_live_secret(raw_out)
+        clean_err = _scrub_live_secret(raw_err)
+    res["stdout"] = clean_out
+    res["stderr"] = clean_err
+    if res.get("error") == "EVAL_TIMEOUT" or res.get("error_code") == "PROCESS_TIMEOUT":
+        raise RPCError(
+            "PROCESS_TIMEOUT",
+            details={
+                "engine": "warm_repl_pool",
+                "session_id": session_id,
+                "timeout_seconds": timeout_seconds,
+                "worker_killed": bool(res.get("worker_killed", True)),
+                "partial_stdout": clean_out[-16384:],
+                "partial_stderr": clean_err[-16384:],
+            },
+        )
+    if res.get("error") == "EVAL_BUSY":
+        raise RPCError("REPL_EVAL_BUSY", details={"session_id": session_id})
+    return res
+
+
+def op_index_search(args: dict[str, Any]) -> dict[str, Any]:
+    import sqlite3 as _sqlite3
+    query = args.get("query")
+    if not isinstance(query, str) or not query.strip():
+        raise RPCError("SEARCH_QUERY_INVALID")
+    limit = min(max(int(args.get("limit", 20)), 1), 100)
+    db_path = Path(r"K:\AgentInfra\ff_sdk\state\code_index.sqlite3")
+    if not db_path.is_file():
+        raise RPCError("INDEX_NOT_BUILT", details={"db_path": str(db_path)})
+    q = query.strip()
+    conn = _sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+    conn.row_factory = _sqlite3.Row
+    try:
+        sql = (
+            "SELECT path, snippet(files_fts, 1, '[', ']', '...', 18) AS snippet, "
+            "bm25(files_fts) AS score "
+            "FROM files_fts WHERE files_fts MATCH ? ORDER BY score LIMIT ?"
+        )
+        try:
+            rows = conn.execute(sql, (q, limit)).fetchall()
+        except _sqlite3.OperationalError:
+            escaped = '"' + q.replace('"', '""') + '"'
+            rows = conn.execute(sql, (escaped, limit)).fetchall()
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            p = Path(str(r["path"]))
+            if is_protected_secret_path(p):
+                continue
+            snip = str(r["snippet"] or "")
+            try:
+                from ff_win_v3_security import scrub_text as _scrub_idx
+                snip = _scrub_idx(snip, STATE.secret)
+            except Exception:
+                snip = _scrub_live_secret(snip)
+            results.append({
+                "path": str(r["path"]),
+                "snippet": snip,
+                "score": round(float(r["score"]), 3),
+            })
+        return {
+            "engine": "fts5",
+            "query": q,
+            "count": len(results),
+            "results": results,
+            "matches": results,
+        }
+    finally:
+        conn.close()
 
 
 def op_read_audit(args: dict[str, Any]) -> dict[str, Any]:
@@ -2022,8 +2220,10 @@ OPS = {
     "get_file_info": op_get_file_info,
     "search_files": op_search_files,
     "search_code": op_search_code,
+    "index_search": op_index_search,
     "edit_block": op_edit_block,
     "run_code": op_run_code,
+    "repl_eval": op_repl_eval,
     "read_audit": op_read_audit,
     "cleanup_sessions": op_cleanup_sessions,
 }
@@ -2257,14 +2457,41 @@ def dispatch(request: dict[str, Any]) -> dict[str, Any]:
             "device": platform.node(), "op": op, "duration_ms": duration,
             "error_code": exc.code, "message": redact_string(exc.message), "details": exc.details,
         }
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         duration = now_ms() - started
         audit_error = audit(op, args, "error", duration, "PROCESS_TIMEOUT")
-        return {
+        raw_out = exc.output if exc.output is not None else getattr(exc, "stdout", None)
+        raw_err = exc.stderr
+        if isinstance(raw_out, bytes):
+            part_out = safe_decode(raw_out[-16384:])
+        elif isinstance(raw_out, str):
+            part_out = raw_out[-16384:]
+        else:
+            part_out = ""
+        if isinstance(raw_err, bytes):
+            part_err = safe_decode(raw_err[-16384:])
+        elif isinstance(raw_err, str):
+            part_err = raw_err[-16384:]
+        else:
+            part_err = ""
+        try:
+            from ff_win_v3_security import scrub_text as _scrub_timeout
+            clean_out = _scrub_timeout(part_out, STATE.secret)
+            clean_err = _scrub_timeout(part_err, STATE.secret)
+        except Exception:
+            clean_out = _scrub_live_secret(part_out)
+            clean_err = _scrub_live_secret(part_err)
+        payload_out: dict[str, Any] = {
             **({"audit_error": audit_error} if audit_error else {}),
             "schema": "ff-win-v3-result-v1", "ok": False, "request_id": request_id,
-            "device": platform.node(), "op": op, "duration_ms": duration, "error_code": "PROCESS_TIMEOUT",
+            "device": platform.node(), "op": op, "duration_ms": duration,
+            "error_code": "PROCESS_TIMEOUT",
+            "partial_stdout": clean_out,
+            "partial_stderr": clean_err,
         }
+        if exc.timeout is not None:
+            payload_out["timeout_seconds"] = exc.timeout
+        return payload_out
     except Exception as exc:
         duration = now_ms() - started
         audit_error = audit(op, args, "error", duration, type(exc).__name__)
@@ -2278,6 +2505,8 @@ def dispatch(request: dict[str, Any]) -> dict[str, Any]:
 
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "FFWinBridgeV3/1"
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return
@@ -2291,6 +2520,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(raw)
 
@@ -2299,12 +2530,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_json(404, {"ok": False, "error_code": "NOT_FOUND"})
             return
         if not self.auth_ok():
+            self.close_connection = True
             self.send_json(403, {"ok": False, "error_code": "AUTH_FAILED"})
             return
         self.send_json(200, op_ping({}))
 
     def do_POST(self) -> None:
         if not self.auth_ok():
+            self.close_connection = True
             self.send_json(403, {"ok": False, "error_code": "AUTH_FAILED"})
             return
         # Refuse ambiguous framing before reading or dispatching any RPC.
@@ -2362,6 +2595,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/shutdown":
             close_runtime_resources()
+            self.close_connection = True
             self.send_json(200, {"ok": True})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return

@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
-from .core import FFBridgeError
+from .errors import FFBridgeError
 
 INDEXABLE_EXTS = frozenset({
     ".py", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".md", ".txt",
@@ -18,6 +18,16 @@ SKIP_DIRS = frozenset({
     "runtime-releases", "dist", "build", ".wrangler", "backups",
 })
 MAX_FILE_BYTES = 262_144  # 256 KiB per file
+
+DEFAULT_INDEX_ROOTS: tuple[str, ...] = (
+    r"K:\AgentInfra\ff_sdk",
+    r"K:\AgentInfra\NativeBridge",
+    r"K:\AgentInfra\TelegramBridge",
+    r"K:\AgentInfra\GoogleDriveDirect",
+    r"K:\FF-Windows-Bridge\workspaces\ff-mcp-v0",
+    r"C:\Users\user\Bridge-Plan-20261214\main-app-access\runtime\bridge-v3",
+    r"K:\FF-Windows-Bridge\staging-core-20261030\runtime\bridge-v3",
+)
 
 
 def _norm_root(path: str | Path) -> str:
@@ -64,11 +74,12 @@ class CodeIndexClient:
 
     def build(
         self,
-        roots: Sequence[str | Path],
+        roots: Sequence[str | Path] | None = None,
         *,
         max_files: int = 5000,
     ) -> dict[str, Any]:
         """Incrementally index text/source files under `roots` (skips unchanged files by mtime/size)."""
+        effective_roots = DEFAULT_INDEX_ROOTS if roots is None else roots
         t0 = time.perf_counter()
         conn = self._connect(readonly=False)
         try:
@@ -84,7 +95,7 @@ class CodeIndexClient:
             skipped = 0
             now = time.time()
 
-            for root_raw in roots:
+            for root_raw in effective_roots:
                 root = Path(root_raw)
                 if not root.is_dir():
                     continue
