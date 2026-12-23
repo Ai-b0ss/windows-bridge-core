@@ -1861,6 +1861,8 @@ def op_run_code(args: dict[str, Any]) -> dict[str, Any]:
         raise RPCError("LANGUAGE_UNSUPPORTED")
     cwd = normalize_path(str(args.get("cwd") or Path.home()))
     env = _sanitized_child_env()
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
     if os.name == "nt":
         from ff_win_owned_job import run_scoped_code
         if not _AGENT_JOB_HANDLE:

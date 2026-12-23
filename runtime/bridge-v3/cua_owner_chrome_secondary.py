@@ -3419,9 +3419,13 @@ class OwnerChromeHiddenSecondaryManager:
                     raise OwnerChromeSecondaryError("FOREGROUND_ROUTE_REQUIRED", "never falls back to foreground", attempted=False)
                 self._check_expected_host(rec, args.get("expected_host"))
                 operation = str(args.get("operation") or args.get("action") or "")
-                if operation not in {"fill", "click", "select", "check", "uncheck", "press"}:
+                if operation not in {"fill", "click", "select", "check", "uncheck", "press", "copy", "paste", "clipboard_read", "clipboard_write"}:
                     raise OwnerChromeSecondaryError("ACTION_INVALID", f"unsupported action: {operation}", attempted=False)
-                raw_value = args.get("value")
+                if not hasattr(self, "_clipboards"):
+                    self._clipboards: dict[str, str] = {}
+                clip_owner = str(rec.get("owner") or args.get("owner") or "default")
+                raw_value = args.get("value") if args.get("value") is not None else args.get("text")
+                max_val_len = 262144 if operation in {"clipboard_write", "paste"} else 16000
                 if operation == "select" and isinstance(raw_value, list):
                     select_values = [str(item) for item in raw_value]
                     if not select_values or sum(len(item) for item in select_values) > 16000:
@@ -3429,9 +3433,51 @@ class OwnerChromeHiddenSecondaryManager:
                     value_payload: Any = select_values
                 else:
                     value = str("" if raw_value is None else raw_value)
-                    if len(value) > 16000:
+                    if len(value) > max_val_len:
                         raise OwnerChromeSecondaryError("ACTION_INVALID", "value too long", attempted=False)
                     value_payload = value
+                if operation == "clipboard_read":
+                    clip_txt = self._clipboards.get(clip_owner, "")
+                    return {
+                        "ok": True,
+                        "acted": True,
+                        "verified": True,
+                        "action": operation,
+                        "clipboard_text": clip_txt,
+                        "clipboard_len": len(clip_txt),
+                        "detail": {"mode": "virtual-clipboard-read", "clipboard_len": len(clip_txt)},
+                        "tab_id": rec["tab_id"],
+                        "target_id": rec["target_id"],
+                        "url": rec["url"],
+                        "url_before": rec["url"],
+                        "url_after": rec["url"],
+                        "navigated": False,
+                        "title": rec["title"],
+                        "trusted_input": False,
+                        "physical_input_used": False,
+                        "route": ROUTE_NAME,
+                    }
+                if operation == "clipboard_write":
+                    self._clipboards[clip_owner] = value_payload
+                    return {
+                        "ok": True,
+                        "acted": True,
+                        "verified": True,
+                        "action": operation,
+                        "clipboard_text": value_payload,
+                        "clipboard_len": len(value_payload),
+                        "detail": {"mode": "virtual-clipboard-write", "clipboard_len": len(value_payload)},
+                        "tab_id": rec["tab_id"],
+                        "target_id": rec["target_id"],
+                        "url": rec["url"],
+                        "url_before": rec["url"],
+                        "url_after": rec["url"],
+                        "navigated": False,
+                        "title": rec["title"],
+                        "trusted_input": False,
+                        "physical_input_used": False,
+                        "route": ROUTE_NAME,
+                    }
                 key = args.get("key")
                 if operation == "press" and (not isinstance(key, str) or not key or len(key) > 64):
                     raise OwnerChromeSecondaryError("KEY_REQUIRED", "press requires a non-empty key string", attempted=False)
@@ -3492,7 +3538,7 @@ class OwnerChromeHiddenSecondaryManager:
                     expected_url = target.get("document_url")
                     if not isinstance(expected_url, str) or not expected_url or len(expected_url) > 8192:
                         raise OwnerChromeSecondaryError("TARGET_INVALID", "semantic target requires observed document_url", attempted=False)
-                if operation == "press" and not has_explicit_target:
+                if operation in {"press", "copy", "paste"} and not has_explicit_target:
                     locate_js = "const e=document.activeElement||document.body;if(!e)return {error:'TARGET_NOT_FOUND'};"
                 elif semantic_target:
                     # Resolve the exact visible accessible name in the same document URL.
@@ -3656,21 +3702,101 @@ class OwnerChromeHiddenSecondaryManager:
                 )
 
                 press_spec = _parse_press_key(key) if operation == "press" and isinstance(key, str) else None
+                _paste_text = value_payload if (operation == "paste" and raw_value is not None) else self._clipboards.get(clip_owner, "")
+                _copy_extract_js = (
+                    "const __ffCopy=()=>{"
+                    "let txt='';"
+                    "try{"
+                    "const dt=typeof DataTransfer==='function'?new DataTransfer():null;"
+                    "if(dt&&typeof ClipboardEvent==='function'){"
+                    "const cev=new ClipboardEvent('copy',{bubbles:true,cancelable:true,composed:true,clipboardData:dt});"
+                    "e.dispatchEvent(cev);"
+                    "txt=dt.getData('text/plain')||'';"
+                    "}}catch(_){}"
+                    "if(!txt){try{txt=String(window.getSelection?.()?.toString()||'');}catch(_){}}"
+                    "if(!txt&&(e.tagName==='TEXTAREA'||e.tagName==='INPUT')){"
+                    "try{"
+                    "const ss=typeof e.selectionStart==='number'?e.selectionStart:0;"
+                    "const se=typeof e.selectionEnd==='number'?e.selectionEnd:0;"
+                    "txt=(se>ss)?String(e.value||'').slice(ss,se):String(e.value||'');"
+                    "}catch(_){}}"
+                    "if(!txt){try{"
+                    "const mon=window.monaco?.editor?.getModels?.();"
+                    "if(Array.isArray(mon)&&mon.length){txt=String(mon[mon.length-1]?.getValue?.()||'');}"
+                    "}catch(_){}}"
+                    "if(!txt){try{"
+                    "const cm=e.closest?.('.cm-editor');"
+                    "const docStr=cm?.cmView?.view?.state?.doc?.toString?.();"
+                    "if(typeof docStr==='string'&&docStr){txt=docStr;}"
+                    "}catch(_){}}"
+                    "return txt;};"
+                )
+                _paste_apply_js = (
+                    f"const __ffPasteVal={json.dumps(_paste_text)};"
+                    "const __ffPaste=()=>{"
+                    "if(typeof e.focus==='function')e.focus({preventScroll:true});"
+                    "let handled=false;"
+                    "try{"
+                    "const dt=typeof DataTransfer==='function'?new DataTransfer():null;"
+                    "if(dt&&typeof ClipboardEvent==='function'){"
+                    "dt.setData('text/plain',__ffPasteVal);"
+                    "const pev=new ClipboardEvent('paste',{bubbles:true,cancelable:true,composed:true,clipboardData:dt});"
+                    "handled=!e.dispatchEvent(pev);"
+                    "}}catch(_){}"
+                    "if(!handled){"
+                    "if(e.tagName==='TEXTAREA'||e.tagName==='INPUT'){"
+                    "if(e.readOnly)return {error:'TARGET_NOT_EDITABLE'};"
+                    "const proto=e.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;"
+                    "const setter=Object.getOwnPropertyDescriptor(proto,'value')?.set;"
+                    "const cur=String(e.value||'');"
+                    "const ss=typeof e.selectionStart==='number'?e.selectionStart:cur.length;"
+                    "const se=typeof e.selectionEnd==='number'?e.selectionEnd:cur.length;"
+                    "const nxt=cur.slice(0,ss)+__ffPasteVal+cur.slice(se);"
+                    "if(setter)setter.call(e,nxt);else e.value=nxt;"
+                    "try{e.setSelectionRange(ss+__ffPasteVal.length,ss+__ffPasteVal.length);}catch(_){}"
+                    "const ie=typeof InputEvent==='function'?new InputEvent('input',{bubbles:true,composed:true,inputType:'insertFromPaste',data:__ffPasteVal}):new Event('input',{bubbles:true,composed:true});"
+                    "e.dispatchEvent(ie);e.dispatchEvent(new Event('change',{bubbles:true}));"
+                    "}else if(e.isContentEditable){"
+                    "try{document.execCommand('insertText',false,__ffPasteVal);}catch(_){e.textContent=(e.textContent||'')+__ffPasteVal;}"
+                    "}}"
+                    "return {mode:'virtual-clipboard-paste',pasted_len:__ffPasteVal.length};};"
+                )
                 press_js = (
                     f"const ks={json.dumps(press_spec or {})};"
-                    "if(typeof e.focus==='function')e.focus({preventScroll:true});"
+                    + _copy_extract_js
+                    + _paste_apply_js
+                    + "if(typeof e.focus==='function')e.focus({preventScroll:true});"
                     "const kinit={...ks,bubbles:true,cancelable:true,composed:true,view:window};"
                     "const proceed=e.dispatchEvent(new KeyboardEvent('keydown',kinit));"
                     "e.dispatchEvent(new KeyboardEvent('keyup',kinit));"
                     "const hasMods=Boolean(ks.ctrlKey||ks.shiftKey||ks.altKey||ks.metaKey);"
+                    "const kl=String(ks.key||'').toLowerCase();"
                     "let detail='dispatched';"
-                    "if(!proceed){detail='prevented_by_page';}"
+                    "if((ks.ctrlKey||ks.metaKey)&&!ks.altKey&&kl==='a'){"
+                    "try{if(typeof e.select==='function')e.select();else document.execCommand('selectAll');}catch(_){}"
+                    "detail={mode:'press-select-all'};"
+                    "}else if((ks.ctrlKey||ks.metaKey)&&!ks.altKey&&(kl==='c'||kl==='x')){"
+                    "const __cp=__ffCopy();"
+                    "detail={mode:'press-copy',clipboard_text:__cp,clipboard_len:__cp.length};"
+                    "}else if((ks.ctrlKey||ks.metaKey)&&!ks.altKey&&kl==='v'){"
+                    "detail=__ffPaste();"
+                    "}else if(!proceed){detail='prevented_by_page';}"
                     "else if(ks.key==='Enter'&&!hasMods&&e.tagName!=='TEXTAREA'&&e.form){"
                     "const __FC=window.HTMLFormElement||(typeof HTMLFormElement!=='undefined'?HTMLFormElement:null);"
                     "const __reqSub=(__FC&&__FC.prototype&&typeof __FC.prototype.requestSubmit==='function')?__FC.prototype.requestSubmit:(typeof e.form.requestSubmit==='function'?e.form.requestSubmit:null);"
                     "if(__reqSub){"
                     "const isSub=(e.tagName==='BUTTON'&&String(e.type||'submit').toLowerCase()==='submit')||(e.tagName==='INPUT'&&['submit','image'].includes(String(e.type||'').toLowerCase()));"
                     "if(isSub)__reqSub.call(e.form,e);else __reqSub.call(e.form);detail='form_submitted';}}"
+                )
+                copy_js = (
+                    _copy_extract_js
+                    + "if(typeof e.focus==='function')e.focus({preventScroll:true});"
+                    "const __cp=__ffCopy();"
+                    "const detail={mode:'virtual-clipboard-copy',clipboard_text:__cp,clipboard_len:__cp.length};"
+                )
+                paste_js = (
+                    _paste_apply_js
+                    + "const __pr=__ffPaste();if(__pr&&__pr.error)return __pr;const detail=__pr;"
                 )
 
                 action_js = {
@@ -3735,6 +3861,8 @@ class OwnerChromeHiddenSecondaryManager:
                         "const detail={mode:'dom-check',checked:false};"
                     ),
                     "press": press_js,
+                    "copy": copy_js,
+                    "paste": paste_js,
                 }[operation]
                 url_before = rec["url"]
                 rec["snapshot"] = None
@@ -3840,13 +3968,22 @@ class OwnerChromeHiddenSecondaryManager:
                             rec["title"] = str(fresh.get("title") or rec["title"])
                     except OwnerChromeSecondaryError:
                         pass
+                _det = outcome.get("detail")
+                _clip_extra: dict[str, Any] = {}
+                if isinstance(_det, dict) and isinstance(_det.get("clipboard_text"), str):
+                    self._clipboards[clip_owner] = _det["clipboard_text"]
+                    _clip_extra["clipboard_text"] = _det["clipboard_text"]
+                    _clip_extra["clipboard_len"] = len(_det["clipboard_text"])
+                if isinstance(_det, dict) and isinstance(_det.get("pasted_len"), int):
+                    _clip_extra["pasted_len"] = _det["pasted_len"]
                 act_out: dict[str, Any] = {
                     "ok": True,
                     "acted": True,
                     "verified": verified,
                     "action": operation,
                     "resolution_attempts": resolution_attempts,
-                    "detail": outcome.get("detail"),
+                    "detail": _det,
+                    **_clip_extra,
                     "tab_id": rec["tab_id"],
                     "target_id": rec["target_id"],
                     "url": rec["url"],
