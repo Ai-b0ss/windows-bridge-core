@@ -1844,7 +1844,7 @@ def op_run_code(args: dict[str, Any]) -> dict[str, Any]:
     timeout = min(max(int(args.get("timeout_seconds", 90)), 1), 300)
     if language in {"python", "py"}:
         executable = sys.executable
-        argv = [executable, "-c", code]
+        argv = [executable, "-X", "utf8", "-c", code]
     elif language in {"powershell", "pwsh", "ps1"}:
         argv = shell_argv(code, "pwsh.exe" if language == "pwsh" else "powershell.exe")
     elif language in {"node", "javascript", "js"}:
